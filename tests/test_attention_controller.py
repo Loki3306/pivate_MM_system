@@ -30,6 +30,7 @@ from src.models.v3_unified_multimodal import V3_HOP_FEATURE_DIM, V3RichLatentUni
 
 s99 = importlib.import_module("scripts.99_v3_unified_multimodal_train")
 s101 = importlib.import_module("scripts.101_v3_controller_eval")
+s102 = importlib.import_module("scripts.102_controller_pareto_eval")
 t100 = importlib.import_module("tests.test_v3_cheatproof_audit")
 
 
@@ -236,3 +237,47 @@ def test_default_uncertainty_threshold_transition_hmm_and_zero_all(tmp_path: Pat
     assert 0.0 <= zchk["trans_hmm_acc"] <= 1.0
     # Synthetic y_te[:4] sorted by (subject, trial_id) is [0, 0, 1, 1], and ctrl_mm holds candidate 0
     assert zchk["ctrl_mm_acc"] == pytest.approx(0.5, abs=1e-6)
+
+
+def test_quiet_anchor_presets_and_pareto_sweep(tmp_path: Path) -> None:
+    cfg = AttentionControllerConfig.preset("low_fa")
+    assert cfg.min_confirm_hops == 6
+    assert cfg.dwell_hops == 8
+    ctrl = CausalAttentionController(cfg)
+
+    # Hop 1 picks argmax (0); hops 2..3 quietly accumulate without flipping; hop 4 settles once onto 1
+    assert ctrl.update(np.array([0.40, 0.35, 0.15, 0.10]), switch_confidence=0.1)["change"] is False
+    r2 = ctrl.update(np.array([0.20, 0.60, 0.10, 0.10]), switch_confidence=0.9)
+    assert r2["change"] is False and r2["selected"] == 0
+    r3 = ctrl.update(np.array([0.15, 0.65, 0.10, 0.10]), switch_confidence=0.9)
+    assert r3["change"] is False and r3["selected"] == 0
+    r4 = ctrl.update(np.array([0.15, 0.70, 0.10, 0.05]), switch_confidence=0.9)
+    assert r4["change"] is True and r4["selected"] == 1
+
+    # End-to-end validation-selected Pareto sweep
+    win_feats, y_all, subjects, trial_ids = t100._make_synthetic_win_feats(
+        n_trials=8, windows_per_trial=5, hops_per_win=20, n_cand=4
+    )
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    torch.save(V3RichLatentUnifiedNet().state_dict(), ckpt_dir / "v3_unified_s42_fold0.pt")
+    (ckpt_dir / "v3_calibration.json").write_text(json.dumps({"folds": {"0": {"mean_T": 1.25}}}), encoding="utf-8")
+
+    idx = np.arange(len(y_all), dtype=np.int64)
+    res = s102.evaluate_pareto_regime(
+        regime_name="loto",
+        splits=[(0, "fold0", idx, idx, idx)],
+        win_feats=win_feats,
+        y_all=y_all,
+        subjects=subjects,
+        trial_ids=trial_ids,
+        ckpt_dir=ckpt_dir,
+        seeds=[42],
+        device=torch.device("cpu"),
+    )
+    for k in ("v3_argmax", "preset_low_fa", "val_low_fa_ctrl", "val_balanced_ctrl", "val_low_fa_hmm", "val_balanced_hmm"):
+        assert k in res["strategies"]
+        assert "post_anchor_fa_per_hour" in res["strategies"][k]
+    assert res["zero_all_check"]["max_spread"] < 1e-6
+    assert res["zero_all_check"]["ctrl_mm_fa_hr"] == 0.0

@@ -46,9 +46,46 @@ class AttentionControllerConfig:
     min_confirm_hops: int = 2
     max_evidence_gap: int = 2
     dwell_hops: int = 4
-    warmup_hops: int = 4
+    anchor_hops: int = 4
+    warmup_hops: int | None = None
     slow_override_margin: float = 0.10
     max_uncertainty: float = 0.985
+
+    @property
+    def effective_anchor_hops(self) -> int:
+        return max(1, int(self.warmup_hops if self.warmup_hops is not None else self.anchor_hops))
+
+    @classmethod
+    def preset(cls, name: str) -> "AttentionControllerConfig":
+        """Return a named controller operating preset (`low_fa`, `balanced`, `fast`)."""
+        key = str(name).strip().lower()
+        if key == "low_fa":
+            return cls(
+                enter_threshold=0.60,
+                confirm_threshold=0.70,
+                margin_threshold=0.05,
+                min_confirm_hops=6,
+                max_evidence_gap=2,
+                dwell_hops=8,
+                anchor_hops=4,
+                slow_override_margin=0.18,
+                max_uncertainty=0.985,
+            )
+        if key == "balanced":
+            return cls(
+                enter_threshold=0.55,
+                confirm_threshold=0.65,
+                margin_threshold=0.04,
+                min_confirm_hops=4,
+                max_evidence_gap=2,
+                dwell_hops=6,
+                anchor_hops=4,
+                slow_override_margin=0.14,
+                max_uncertainty=0.985,
+            )
+        if key == "fast":
+            return cls()
+        raise ValueError(f"Unknown AttentionControllerConfig preset: {name}")
 
 
 class CausalAttentionController:
@@ -66,6 +103,7 @@ class CausalAttentionController:
         self.evidence_gap = 0
         self.hops_since_switch = 0
         self.hop_count = 0
+        self._anchor_sum: np.ndarray | None = None
 
     def update(
         self,
@@ -97,6 +135,7 @@ class CausalAttentionController:
             self.mode = ControllerMode.UNCERTAIN if is_uncertain else ControllerMode.STEADY
             self.hops_since_switch = self.cfg.dwell_hops
             self.hop_count = 1
+            self._anchor_sum = p.copy()
             return {
                 "mode": self.mode.name,
                 "selected": self.current_candidate,
@@ -110,17 +149,35 @@ class CausalAttentionController:
         self.hop_count += 1
         self.hops_since_switch += 1
         candidate = int(np.argmax(p))
+        eff_anchor = self.cfg.effective_anchor_hops
 
-        # Warmup anchor settlement during first few hops (when initial window is noisy)
-        if self.hop_count <= self.cfg.warmup_hops and not is_uncertain:
-            prev = self.current_candidate
-            self.current_candidate = candidate
-            self.mode = ControllerMode.STEADY
+        # Quiet anchor accumulation: avoid flipping every 0.5s during initial hops
+        if self.hop_count < eff_anchor:
+            self._anchor_sum = p.copy() if self._anchor_sum is None else (self._anchor_sum + p)
+            self.mode = ControllerMode.UNCERTAIN if is_uncertain else ControllerMode.STEADY
             return {
                 "mode": self.mode.name,
                 "selected": self.current_candidate,
-                "previous": prev if candidate != prev else None,
-                "change": candidate != prev,
+                "previous": None,
+                "change": False,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+        if self.hop_count == eff_anchor and eff_anchor > 1:
+            self._anchor_sum = p.copy() if self._anchor_sum is None else (self._anchor_sum + p)
+            settled = int(np.argmax(self._anchor_sum))
+            prev = self.current_candidate
+            changed = (settled != prev) and not is_uncertain
+            if changed:
+                self.current_candidate = settled
+                self.hops_since_switch = 0
+            self.mode = ControllerMode.UNCERTAIN if is_uncertain else ControllerMode.STEADY
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": prev if changed else None,
+                "change": changed,
                 "switch_confidence": sw_conf,
                 "gaze_confidence": _g_conf,
                 "eeg_uncertainty": unc,
@@ -285,7 +342,8 @@ class TransitionModulatedHMMController:
         hazard_gain: float = 0.35,
         max_hazard: float = 0.45,
         min_hold_hops: int = 2,
-        warmup_hops: int = 4,
+        warmup_hops: int | None = None,
+        anchor_hops: int = 4,
     ) -> None:
         self.k_cand = int(k_cand)
         if self.k_cand < 2:
@@ -294,7 +352,9 @@ class TransitionModulatedHMMController:
         self.hazard_gain = float(max(0.0, hazard_gain))
         self.max_hazard = float(np.clip(max_hazard, self.base_hazard, 0.99))
         self.min_hold_hops = max(0, int(min_hold_hops))
-        self.warmup_hops = max(0, int(warmup_hops))
+        eff_a = warmup_hops if warmup_hops is not None else anchor_hops
+        self.anchor_hops = max(1, int(eff_a))
+        self.warmup_hops = self.anchor_hops
         self.reset()
 
     def reset(self) -> None:
@@ -339,10 +399,15 @@ class TransitionModulatedHMMController:
         self.hop_count += 1
         self.hops_since_switch += 1
 
-        if self.hop_count <= self.warmup_hops:
+        # Quiet anchor accumulation during initial hops (settle at most once at anchor_hops)
+        if self.hop_count < self.anchor_hops:
+            return self.prev_sel, False
+        if self.hop_count == self.anchor_hops and self.anchor_hops > 1:
             changed = cand != self.prev_sel
-            self.prev_sel = cand
-            return cand, changed
+            if changed:
+                self.prev_sel = cand
+                self.hops_since_switch = 0
+            return self.prev_sel, changed
 
         if cand == self.prev_sel:
             return self.prev_sel, False
@@ -400,13 +465,19 @@ def compute_event_switch_metrics(
     # Trial-level mode vote over 30s steady trial
     acc_30s_hits = []
     false_events = 0
+    post_anchor_events = 0
+    anchor_h = min(4, max(0, t_hops - 1))
     for i in range(n_st):
         vals, cnts = np.unique(steady_preds[i], return_counts=True)
         acc_30s_hits.append(float(vals[int(np.argmax(cnts))] == int(steady_targets[i])))
-        false_events += int(np.sum(steady_preds[i, 1:] != steady_preds[i, :-1]))
+        flips = steady_preds[i, 1:] != steady_preds[i, :-1]
+        false_events += int(np.sum(flips))
+        post_anchor_events += int(np.sum(flips[anchor_h:]))
 
     total_steady_hours = max(1e-9, (n_st * t_hops * float(hop_sec)) / 3600.0)
+    post_anchor_hours = max(1e-9, (n_st * max(1, t_hops - anchor_h) * float(hop_sec)) / 3600.0)
     fa_per_hour = float(false_events / total_steady_hours)
+    post_anchor_fa_per_hour = float(post_anchor_events / post_anchor_hours)
 
     # Event latency, miss rate, Expected Switch Duration (Geirnaert et al. 2019), and post-switch accuracy
     latencies: list[float] = []
@@ -448,6 +519,7 @@ def compute_event_switch_metrics(
         "steady_acc_hop": acc_hop,
         "steady_acc_30s": float(np.mean(acc_30s_hits)) if acc_30s_hits else 0.0,
         "false_switches_per_hour": fa_per_hour,
+        "post_anchor_fa_per_hour": post_anchor_fa_per_hour,
         "miss_rate": miss_rate,
         "p50_latency_sec": p50_lat,
         "p90_latency_sec": p90_lat,

@@ -146,7 +146,7 @@ def make_randomized_spliced_trajectories_v3(
     sw_target = post_win.to(dtype)
     ce_weight = torch.where(
         post_win,
-        torch.full((bsz, t_hops), 5.0, device=device, dtype=dtype),
+        torch.full((bsz, t_hops), 1.5, device=device, dtype=dtype),
         torch.ones((bsz, t_hops), device=device, dtype=dtype),
     )
     return x_traj, y_hops, sw_target, ce_weight
@@ -209,8 +209,8 @@ def train_v3_unified_fold(
     kl_temp: float = 1.5,
     focal_alpha: float = 0.75,
     focal_gamma: float = 2.0,
-    focal_pos_weight: float = 8.0,
-    switch_loss_weight: float = 1.0,
+    focal_pos_weight: float = 1.5,
+    switch_loss_weight: float = 0.25,
     p_drop_eeg: float = 0.10,
     p_drop_gaze: float = 0.20,
     p_drop_imu: float = 0.15,
@@ -262,8 +262,8 @@ def train_v3_unified_fold(
                 b_idx = perm[s0 : s0 + int(batch_size)]
                 bsz = b_idx.numel()
 
-                # 50% steady + 50% randomized dynamic switch trajectories
-                sw_sample_mask = torch.rand((bsz,), generator=gen, device=device) < 0.5
+                # 70% steady + 30% real spliced dynamic switch trajectories
+                sw_sample_mask = torch.rand((bsz,), generator=gen, device=device) < 0.30
                 if bsz >= 2 and not bool(sw_sample_mask.any()):
                     sw_sample_mask[0] = True
                 if bsz >= 2 and bool(sw_sample_mask.all()):
@@ -380,8 +380,9 @@ def train_v3_unified_fold(
                 fp_v = float((va_st_prob >= 0.5).sum().item())
                 fn_v = float((post_det_t < 0.5).sum().item())
                 va_sw_f1 = (2.0 * tp_v) / max(1.0, 2.0 * tp_v + fp_v + fn_v)
+                va_fa = float((va_st_prob >= 0.5).float().mean().item())
 
-            sel = 0.45 * va_acc + 0.40 * va_sw_acc + 0.15 * va_sw_f1
+            sel = 0.65 * va_acc + 0.25 * va_sw_acc + 0.10 * va_sw_f1 - 0.50 * va_fa
             sch.step(sel)
             sc = (round(sel, 5), -va_ce)
             if sc > best_score:
@@ -557,8 +558,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kl-temp", type=float, default=1.5)
     p.add_argument("--focal-alpha", type=float, default=0.75)
     p.add_argument("--focal-gamma", type=float, default=2.0)
-    p.add_argument("--focal-pos-weight", type=float, default=8.0)
-    p.add_argument("--switch-loss-weight", type=float, default=1.0)
+    p.add_argument("--focal-pos-weight", type=float, default=1.5)
+    p.add_argument("--switch-loss-weight", type=float, default=0.25)
     p.add_argument("--p-drop-eeg", type=float, default=0.10)
     p.add_argument("--p-drop-gaze", type=float, default=0.20)
     p.add_argument("--p-drop-imu", type=float, default=0.15)

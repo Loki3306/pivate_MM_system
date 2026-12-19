@@ -51,6 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.deployment.bocpd_switch_filter import CausalBOCPDAttentionFilter
 from src.models.v3_unified_multimodal import (
     V3_DOA_CONF_INDEX,
     V3_EEG_FEAT_INDICES,
@@ -119,14 +120,14 @@ def apply_ablation_transform(
     seed: int = 1234,
 ) -> torch.Tensor:
     """Return a copy of `[B, T, K, 26]` modified according to `mode`."""
-    if mode in ("full_clean", "raw_splice_no_synth"):
+    if mode in ("full_clean", "raw_splice_no_synth", "bocpd_v3"):
         return x_t
 
     out = x_t.clone()
     gen = torch.Generator(device=x_t.device)
     gen.manual_seed(int(seed))
 
-    if mode == "zero_all":
+    if mode in ("zero_all", "bocpd_zero_all"):
         out.zero_()
     elif mode == "zero_eeg":
         out[:, :, :, V3_EEG_FEAT_INDICES] = 0.0
@@ -224,6 +225,60 @@ def check_strict_causality_and_permutation(
     }
 
 
+def _apply_bocpd_batch(
+    x_np: np.ndarray,
+    logits_np: np.ndarray,
+    swp_np: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run causal `CausalBOCPDAttentionFilter` per trial over `[2s, 5s, 10s]` scores."""
+    bsz, t_hops, k_cand, _ = x_np.shape
+    log_post = np.zeros((bsz, t_hops, k_cand), dtype=np.float32)
+    cp_prob = np.zeros((bsz, t_hops), dtype=np.float32)
+    for b in range(bsz):
+        flt = CausalBOCPDAttentionFilter(k_max=k_cand, r_max=20, dt_sec=0.5, beta=1.0)
+        prev_gaze = x_np[b, 0, :, 24]
+        for t in range(t_hops):
+            s_2s = x_np[b, t, :, 0] + 0.5 * x_np[b, t, :, 24]
+            s_5s = x_np[b, t, :, 1] + 0.5 * x_np[b, t, :, 5]
+            s_10s = logits_np[b, t, :]
+            scores_mh = np.stack([s_2s, s_5s, s_10s], axis=-1)
+            gaze_jump = max(0.0, float(np.linalg.norm(x_np[b, t, :, 24] - prev_gaze)) - 0.6)
+            prev_gaze = x_np[b, t, :, 24]
+            onset = float(np.clip(max(float(swp_np[b, t]), 0.6 * gaze_jump), 0.0, 1.0))
+            p_t = flt.step(s_10s, onset=onset, scores_mh=scores_mh)
+            log_post[b, t, :] = np.log(np.clip(p_t, 1e-8, 1.0))
+            cp_prob[b, t] = float(flt.changepoint_prob)
+    return log_post, cp_prob
+
+
+def _compute_extended_metrics(
+    lg_steady: np.ndarray,
+    swp_steady: np.ndarray,
+    lg_sw: np.ndarray,
+    swp_sw: np.ndarray,
+    y_true: np.ndarray,
+    h_switch: np.ndarray,
+) -> dict[str, float]:
+    base = s96.compute_unified_metrics(lg_steady, swp_steady, lg_sw, swp_sw, y_true, h_switch)
+    n_trials, t_hops, n_cand = lg_sw.shape
+    for sec_label, n_post in (("5_0s", 10), ("10_0s", 20)):
+        hits_4w, hits_2w = [], []
+        for i in range(n_trials):
+            h0 = int(h_switch[i])
+            h1 = min(t_hops, h0 + n_post)
+            if h1 <= h0:
+                continue
+            yt = int(y_true[i])
+            seg = lg_sw[i, h0:h1, :]
+            hits_4w.append((seg.argmax(axis=-1) == yt).astype(np.float32))
+            other = [c for c in range(n_cand) if c != yt]
+            p2 = [(seg[:, yt] > seg[:, c]).astype(np.float32) for c in other]
+            hits_2w.append(np.mean(p2, axis=0))
+        base[f"switch_{sec_label}_post_4way"] = float(np.mean(np.concatenate(hits_4w))) if hits_4w else 0.0
+        base[f"switch_{sec_label}_post_2way"] = float(np.mean(np.concatenate(hits_2w))) if hits_2w else 0.0
+    return base
+
+
 def evaluate_regime_audit(
     *,
     regime_name: str,
@@ -299,14 +354,22 @@ def evaluate_regime_audit(
                     lg_sw_seeds.append(out_sw["logits"].float().cpu().numpy())
                     swp_sw_seeds.append(out_sw["switch_prob"].float().cpu().numpy())
 
-            all_lg_steady.append(np.mean(lg_st_seeds, axis=0))
-            all_swp_steady.append(np.mean(swp_st_seeds, axis=0))
-            all_lg_sw.append(np.mean(lg_sw_seeds, axis=0))
-            all_swp_sw.append(np.mean(swp_sw_seeds, axis=0))
+            lg_st_m = np.mean(lg_st_seeds, axis=0)
+            swp_st_m = np.mean(swp_st_seeds, axis=0)
+            lg_sw_m = np.mean(lg_sw_seeds, axis=0)
+            swp_sw_m = np.mean(swp_sw_seeds, axis=0)
+            if mode in ("bocpd_v3", "bocpd_zero_all"):
+                lg_st_m, swp_st_m = _apply_bocpd_batch(x_st.cpu().numpy(), lg_st_m, swp_st_m)
+                lg_sw_m, swp_sw_m = _apply_bocpd_batch(x_sw.cpu().numpy(), lg_sw_m, swp_sw_m)
+
+            all_lg_steady.append(lg_st_m)
+            all_swp_steady.append(swp_st_m)
+            all_lg_sw.append(lg_sw_m)
+            all_swp_sw.append(swp_sw_m)
             all_y_te.append(y_te_t.cpu().numpy())
             all_h_sw.append(h_sw_te.cpu().numpy())
 
-        results_by_mode[mode] = s96.compute_unified_metrics(
+        results_by_mode[mode] = _compute_extended_metrics(
             np.concatenate(all_lg_steady, axis=0),
             np.concatenate(all_swp_steady, axis=0),
             np.concatenate(all_lg_sw, axis=0),
@@ -320,7 +383,9 @@ def evaluate_regime_audit(
 
 DEFAULT_MODES = [
     "full_clean",
+    "bocpd_v3",
     "zero_all",
+    "bocpd_zero_all",
     "zero_eeg",
     "random_eeg",
     "shuffled_eeg",
@@ -409,15 +474,15 @@ def main(argv: list[str] | None = None) -> int:
             f"[{'PASS' if inv['causality_pass'] else 'FAIL'}]\n"
             f"  Candidate Slot Permutation Invariance           : max_diff={inv['perm_max_diff']:.2e} "
             f"[{'PASS' if inv['perm_pass'] else 'FAIL'}]\n"
-            f"  {'Mode':<24} | {'Hop 4w':>7} {'Hop 2w':>7} | {'30s 4w':>7} {'30s 2w':>7} | {'SW2.5 4w':>8} {'SW2.5 2w':>8} | {'det_F1':>7} {'FA':>7}"
+            f"  {'Mode':<24} | {'Hop 4w':>7} {'Hop 2w':>7} | {'30s 4w':>7} {'30s 2w':>7} | {'SW2.5':>6} {'SW5.0':>6} {'SW10':>6} | {'det_F1':>7} {'FA':>7}"
         )
-        print("  " + "-" * 96)
+        print("  " + "-" * 106)
         for mname in modes:
             m = res["modes"][mname]
             print(
                 f"  {mname:<24} | {m['acc_4way_hop']:7.4f} {m['acc_2way_hop']:7.4f} | "
                 f"{m['acc_4way_30s']:7.4f} {m['acc_2way_30s']:7.4f} | "
-                f"{m['switch_2_5s_post_4way']:8.4f} {m['switch_2_5s_post_2way']:8.4f} | "
+                f"{m['switch_2_5s_post_4way']:6.4f} {m['switch_5_0s_post_4way']:6.4f} {m['switch_10_0s_post_4way']:6.4f} | "
                 f"{m['switch_det_f1']:7.4f} {m['steady_false_alarm_rate']:7.4f}"
             )
 

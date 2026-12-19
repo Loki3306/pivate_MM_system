@@ -131,6 +131,9 @@ def test_evaluate_regime_audit_end_to_end(tmp_path: Path) -> None:
     for m in s100.DEFAULT_MODES:
         assert m in res["modes"]
         assert 0.0 <= res["modes"][m]["acc_4way_hop"] <= 1.0
-    # zero_all on balanced K=4 with argmax tie-breaking hits 0.25 4-way and ~0.50 2-way
+        assert 0.0 <= res["modes"][m]["switch_5_0s_post_4way"] <= 1.0
+        assert 0.0 <= res["modes"][m]["switch_10_0s_post_4way"] <= 1.0
+    # zero_all and bocpd_zero_all on balanced K=4 with argmax tie-breaking hit 0.25 4-way
     assert abs(res["modes"]["zero_all"]["acc_4way_hop"] - 0.25) < 1e-6
     assert abs(res["modes"]["zero_all"]["acc_2way_hop"] - 0.50) < 0.02
+    assert abs(res["modes"]["bocpd_zero_all"]["acc_4way_hop"] - 0.25) < 1e-6

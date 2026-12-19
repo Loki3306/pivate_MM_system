@@ -190,6 +190,66 @@ def _build_loso_splits(
     return splits
 
 
+def fit_temperature_scaling(va_logits: np.ndarray, va_targets: np.ndarray) -> float:
+    """Fit positive scalar temperature `T` minimizing NLL on validation logits only."""
+    z = np.asarray(va_logits, dtype=np.float64).reshape(-1, va_logits.shape[-1])
+    y = np.asarray(va_targets, dtype=np.int64).reshape(-1)
+    if z.shape[0] == 0:
+        return 1.0
+    # 1D grid search + local parabolic refinement over log(T) in [-1.4, 1.6]
+    best_t = 1.0
+    best_nll = float("inf")
+    for log_t in np.linspace(-1.4, 1.6, 121):
+        t = float(math.exp(float(log_t)))
+        zt = z / t
+        zt = zt - np.max(zt, axis=1, keepdims=True)
+        lse = np.log(np.sum(np.exp(zt), axis=1))
+        nll = float(np.mean(lse - zt[np.arange(len(y)), y]))
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    lo = math.log(max(0.25, best_t)) - 0.05
+    hi = math.log(min(5.0, best_t)) + 0.05
+    for log_t in np.linspace(lo, hi, 41):
+        t = float(math.exp(float(log_t)))
+        zt = z / t
+        zt = zt - np.max(zt, axis=1, keepdims=True)
+        lse = np.log(np.sum(np.exp(zt), axis=1))
+        nll = float(np.mean(lse - zt[np.arange(len(y)), y]))
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    return float(np.clip(best_t, 0.25, 5.0))
+
+
+def compute_calibration_metrics(
+    logits: np.ndarray,
+    y_trials: np.ndarray,
+    temperature: float = 1.0,
+    n_bins: int = 10,
+) -> dict[str, float]:
+    """Compute hop-level NLL, Brier score, and ECE-10 on `(N, T, K)` logits."""
+    n_tr, t_hops, n_cand = logits.shape
+    z = np.asarray(logits, dtype=np.float64).reshape(-1, n_cand) / max(float(temperature), 1e-6)
+    y = np.broadcast_to(np.asarray(y_trials, dtype=np.int64)[:, None], (n_tr, t_hops)).reshape(-1)
+    z_shift = z - np.max(z, axis=1, keepdims=True)
+    exp_z = np.exp(z_shift)
+    probs = exp_z / np.sum(exp_z, axis=1, keepdims=True)
+    nll = float(-np.mean(np.log(np.clip(probs[np.arange(len(y)), y], 1e-12, 1.0))))
+    one_hot = np.eye(n_cand, dtype=np.float64)[y]
+    brier = float(np.mean(np.sum((probs - one_hot) ** 2, axis=1)))
+    conf = np.max(probs, axis=1)
+    correct = (np.argmax(probs, axis=1) == y).astype(np.float64)
+    ece = 0.0
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    for b in range(n_bins):
+        lo, hi = edges[b], edges[b + 1]
+        in_bin = (conf >= lo) & (conf <= hi if b == n_bins - 1 else conf < hi)
+        if np.any(in_bin):
+            ece += float(np.mean(in_bin)) * abs(float(np.mean(correct[in_bin])) - float(np.mean(conf[in_bin])))
+    return {"nll": nll, "brier": brier, "ece_10": float(ece)}
+
+
 def train_v3_unified_fold(
     *,
     x_tr: np.ndarray,
@@ -214,6 +274,9 @@ def train_v3_unified_fold(
     p_drop_eeg: float = 0.10,
     p_drop_gaze: float = 0.20,
     p_drop_imu: float = 0.15,
+    steady_only: bool = False,
+    p_switch_train: float = 0.30,
+    calib_out: dict[str, Any] | None = None,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, dict[str, torch.Tensor]]:
     """Train one `(seed, fold)` of `V3RichLatentUnifiedNet`."""
@@ -262,12 +325,15 @@ def train_v3_unified_fold(
                 b_idx = perm[s0 : s0 + int(batch_size)]
                 bsz = b_idx.numel()
 
-                # 70% steady + 30% real spliced dynamic switch trajectories
-                sw_sample_mask = torch.rand((bsz,), generator=gen, device=device) < 0.30
-                if bsz >= 2 and not bool(sw_sample_mask.any()):
-                    sw_sample_mask[0] = True
-                if bsz >= 2 and bool(sw_sample_mask.all()):
-                    sw_sample_mask[0] = False
+                eff_p_sw = 0.0 if steady_only else float(p_switch_train)
+                if eff_p_sw > 0.0:
+                    sw_sample_mask = torch.rand((bsz,), generator=gen, device=device) < eff_p_sw
+                    if bsz >= 2 and not bool(sw_sample_mask.any()):
+                        sw_sample_mask[0] = True
+                    if bsz >= 2 and bool(sw_sample_mask.all()):
+                        sw_sample_mask[0] = False
+                else:
+                    sw_sample_mask = torch.zeros((bsz,), dtype=torch.bool, device=device)
 
                 x_in = x_tr_t[b_idx].clone()
                 y_hops = y_tr_t[b_idx].unsqueeze(1).expand(bsz, HOPS_PER_30S).clone()
@@ -344,7 +410,8 @@ def train_v3_unified_fold(
                     else:
                         kl_loss = lg.new_zeros(())
 
-                    loss = ce_loss + float(switch_loss_weight) * sw_loss + kl_loss
+                    eff_sw_w = 0.0 if steady_only else float(switch_loss_weight)
+                    loss = ce_loss + eff_sw_w * sw_loss + kl_loss
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -382,7 +449,10 @@ def train_v3_unified_fold(
                 va_sw_f1 = (2.0 * tp_v) / max(1.0, 2.0 * tp_v + fp_v + fn_v)
                 va_fa = float((va_st_prob >= 0.5).float().mean().item())
 
-            sel = 0.80 * va_acc + 0.15 * va_sw_acc + 0.05 * va_sw_f1 - 0.50 * va_fa
+            if steady_only:
+                sel = float(va_acc)
+            else:
+                sel = 0.80 * va_acc + 0.15 * va_sw_acc + 0.05 * va_sw_f1 - 0.50 * va_fa
             sch.step(sel)
             sc = (round(sel, 5), -va_ce)
             if sc > best_score:
@@ -397,6 +467,7 @@ def train_v3_unified_fold(
         model.load_state_dict(best_state)
         model.eval()
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+            va_lg_best = model.forward_sequence(x_va_t)["logits"].float().cpu().numpy().astype(np.float32)
             te_out = model.forward_sequence(x_te_t)
             te_lg = te_out["logits"].float().cpu().numpy().astype(np.float32)
             te_sw_prob = te_out["switch_prob"].float().cpu().numpy().astype(np.float32)
@@ -407,6 +478,13 @@ def train_v3_unified_fold(
             te_sw_out = model.forward_sequence(x_te_sw)
             te_sw_lg = te_sw_out["logits"].float().cpu().numpy().astype(np.float32)
             te_sw_prob_sw = te_sw_out["switch_prob"].float().cpu().numpy().astype(np.float32)
+
+        temp_t = fit_temperature_scaling(
+            va_lg_best,
+            np.broadcast_to(y_va[:, None], va_lg_best.shape[:2]),
+        )
+        if calib_out is not None:
+            calib_out["temperature_T"] = float(temp_t)
 
         n_params = sum(p.numel() for p in model.parameters())
         cpu_state = {k: v.detach().cpu() for k, v in best_state.items()}
@@ -474,6 +552,7 @@ def _run_regime(
     te_swp_by_sf: dict[tuple[int, int], np.ndarray] = {}
     te_sw_lg_by_sf: dict[tuple[int, int], np.ndarray] = {}
     te_sw_swp_by_sf: dict[tuple[int, int], np.ndarray] = {}
+    calib_by_sf: dict[tuple[int, int], dict[str, Any]] = {}
     h_sw_te_by_f: dict[int, np.ndarray] = {}
     n_params_ref = [0]
 
@@ -481,6 +560,7 @@ def _run_regime(
         si, fi = jobs[j_idx]
         sv = seeds[si]
         fold_id, x_tr, y_tr, z_v2_tr, x_va, y_va, x_te, y_te, _, _ = fold_data[fi]
+        cal_box: dict[str, Any] = {}
         te_lg, te_swp, te_sw_lg, te_sw_swp, h_sw_te, n_params, st = train_v3_unified_fold(
             x_tr=x_tr,
             y_tr=y_tr,
@@ -504,6 +584,9 @@ def _run_regime(
             p_drop_eeg=float(args.p_drop_eeg),
             p_drop_gaze=float(args.p_drop_gaze),
             p_drop_imu=float(args.p_drop_imu),
+            steady_only=bool(args.steady_only),
+            p_switch_train=float(args.p_switch_train),
+            calib_out=cal_box,
             seed=sv + fold_id * 13,
         )
         n_params_ref[0] = n_params
@@ -511,6 +594,7 @@ def _run_regime(
         te_swp_by_sf[(si, fi)] = te_swp
         te_sw_lg_by_sf[(si, fi)] = te_sw_lg
         te_sw_swp_by_sf[(si, fi)] = te_sw_swp
+        calib_by_sf[(si, fi)] = cal_box
         h_sw_te_by_f[fi] = h_sw_te
         torch.save(st, ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt")
 
@@ -518,22 +602,48 @@ def _run_regime(
     s88._run_jobs_dynamic(len(jobs), slots, _job)
 
     all_lg_steady, all_swp_steady, all_lg_sw, all_swp_sw, all_y_te, all_h_sw = [], [], [], [], [], []
-    for fi, (_, _, _, _, _, _, _, y_te, _, _) in enumerate(fold_data):
-        all_lg_steady.append(np.mean([te_lg_by_sf[(si, fi)] for si in range(len(seeds))], axis=0))
+    all_lg_cal = []
+    cal_records: dict[str, Any] = {}
+    fold_temps: list[float] = []
+    for fi, (fold_id, _, _, _, _, _, _, y_te, _, _) in enumerate(fold_data):
+        temps_f = [float(calib_by_sf[(si, fi)].get("temperature_T", 1.0)) for si in range(len(seeds))]
+        t_mean_f = float(np.mean(temps_f))
+        fold_temps.append(t_mean_f)
+        cal_records[str(fold_id)] = {
+            "mean_T": t_mean_f,
+            "by_seed": {str(seeds[si]): temps_f[si] for si in range(len(seeds))},
+        }
+        lg_f = np.mean([te_lg_by_sf[(si, fi)] for si in range(len(seeds))], axis=0)
+        all_lg_steady.append(lg_f)
+        all_lg_cal.append(lg_f / max(t_mean_f, 1e-6))
         all_swp_steady.append(np.mean([te_swp_by_sf[(si, fi)] for si in range(len(seeds))], axis=0))
         all_lg_sw.append(np.mean([te_sw_lg_by_sf[(si, fi)] for si in range(len(seeds))], axis=0))
         all_swp_sw.append(np.mean([te_sw_swp_by_sf[(si, fi)] for si in range(len(seeds))], axis=0))
         all_y_te.append(y_te)
         all_h_sw.append(h_sw_te_by_f[fi])
 
+    (ckpt_dir / "v3_calibration.json").write_text(json.dumps({"folds": cal_records}, indent=2), encoding="utf-8")
+
+    cat_lg_steady = np.concatenate(all_lg_steady, axis=0)
+    cat_lg_cal = np.concatenate(all_lg_cal, axis=0)
+    cat_y_te = np.concatenate(all_y_te, axis=0)
     metrics = s96.compute_unified_metrics(
-        np.concatenate(all_lg_steady, axis=0),
+        cat_lg_steady,
         np.concatenate(all_swp_steady, axis=0),
         np.concatenate(all_lg_sw, axis=0),
         np.concatenate(all_swp_sw, axis=0),
-        np.concatenate(all_y_te, axis=0),
+        cat_y_te,
         np.concatenate(all_h_sw, axis=0),
     )
+    raw_cal = compute_calibration_metrics(cat_lg_steady, cat_y_te, temperature=1.0)
+    val_cal = compute_calibration_metrics(cat_lg_cal, cat_y_te, temperature=1.0)
+    metrics["mean_temperature_T"] = float(np.mean(fold_temps))
+    metrics["raw_nll"] = raw_cal["nll"]
+    metrics["raw_brier"] = raw_cal["brier"]
+    metrics["raw_ece_10"] = raw_cal["ece_10"]
+    metrics["cal_nll"] = val_cal["nll"]
+    metrics["cal_brier"] = val_cal["brier"]
+    metrics["cal_ece_10"] = val_cal["ece_10"]
     return metrics, int(n_params_ref[0])
 
 
@@ -563,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--p-drop-eeg", type=float, default=0.10)
     p.add_argument("--p-drop-gaze", type=float, default=0.20)
     p.add_argument("--p-drop-imu", type=float, default=0.15)
+    p.add_argument("--steady-only", action="store_true", help="Train pure steady-state V3 backbone (EXP-01)")
+    p.add_argument("--p-switch-train", type=float, default=0.30)
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args(argv)
 
@@ -592,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     seeds = [42] if args.smoke else [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     cm_seeds = [int(s.strip()) for s in args.cm_seeds.split(",") if s.strip()]
     n_epochs = 2 if args.smoke else int(args.epochs)
-    patience = 2 if args.smoke else int(args.patience)
+    patience = 2 if args.smoke else (max(12, int(args.patience)) if args.steady_only else int(args.patience))
 
     s80._log(f"Computing V3 0.5s hop rich features ({V3_HOP_FEATURE_DIM}-dim)...")
     win_feats = build_v3_hop_features_from_cache(
@@ -695,6 +807,10 @@ def main(argv: list[str] | None = None) -> int:
             f"\n=== V3 UNIFIED MULTIMODAL [{rname.upper()}] ({n_params_final} params, {summary['elapsed_sec']:.1f}s) ===\n"
             f"  Steady | hop 4w={m['acc_4way_hop']:.4f} 2w={m['acc_2way_hop']:.4f} | "
             f"30s 4w={m['acc_4way_30s']:.4f} 2w={m['acc_2way_30s']:.4f}\n"
+            f"  Calib  | T={m.get('mean_temperature_T', 1.0):.3f} | "
+            f"NLL {m.get('raw_nll', 0.0):.4f}->{m.get('cal_nll', 0.0):.4f} | "
+            f"Brier {m.get('raw_brier', 0.0):.4f}->{m.get('cal_brier', 0.0):.4f} | "
+            f"ECE {m.get('raw_ece_10', 0.0):.4f}->{m.get('cal_ece_10', 0.0):.4f}\n"
             f"  SW2.5s | 4w={m['switch_2_5s_post_4way']:.4f} 2w={m['switch_2_5s_post_2way']:.4f} | "
             f"det_f1={m['switch_det_f1']:.4f} (FA={m['steady_false_alarm_rate']:.4f})"
         )

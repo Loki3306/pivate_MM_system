@@ -1,0 +1,355 @@
+"""Causal 4-state attention controller and event-level switch evaluation utilities.
+
+Decouples steady-state AAD posterior estimation (frozen calibrated backbone)
+from event-driven candidate switching and bounded audio gain adaptation:
+
+  - ``STEADY``: maintain ``current_candidate`` cleanly without ping-ponging.
+  - ``SUSPECTED``: fast evidence disagrees with ``current_candidate``; gather
+    confirmation hops before committing an audio change.
+  - ``CONFIRMED``: sustained multi-hop evidence confirms a new target; emit
+    ``change=True`` and restart the minimum dwell cooldown.
+  - ``UNCERTAIN``: high neural uncertainty holds the previous safe candidate.
+
+Also provides ``HysteresisBaselineController``, ``CausalHMMController``,
+``compute_bounded_gain_update``, and ``compute_event_switch_metrics``
+(reporting event-level ``false_switches_per_hour``, ``P50/P90/P95`` latency,
+``expected_switch_duration_sec``, and ``SW2.5s/5.0s/10.0s`` accuracy).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum, auto
+import math
+from typing import Any
+
+import numpy as np
+
+
+class ControllerMode(Enum):
+    """Operational states of the causal audio-attention controller."""
+
+    STEADY = auto()
+    SUSPECTED = auto()
+    CONFIRMED = auto()
+    UNCERTAIN = auto()
+
+
+@dataclass
+class AttentionControllerConfig:
+    """Configuration for ``CausalAttentionController``."""
+
+    enter_threshold: float = 0.55
+    confirm_threshold: float = 0.65
+    margin_threshold: float = 0.03
+    min_confirm_hops: int = 2
+    max_evidence_gap: int = 2
+    dwell_hops: int = 4
+    max_uncertainty: float = 0.85
+
+
+class CausalAttentionController:
+    """Strictly causal 4-state event controller over calibrated AAD posteriors."""
+
+    def __init__(self, config: AttentionControllerConfig | None = None) -> None:
+        self.cfg = config or AttentionControllerConfig()
+        self.reset()
+
+    def reset(self) -> None:
+        self.mode = ControllerMode.UNCERTAIN
+        self.current_candidate: int | None = None
+        self.proposed_candidate: int | None = None
+        self.confirm_hops = 0
+        self.evidence_gap = 0
+        self.hops_since_switch = 0
+
+    def update(
+        self,
+        probabilities: np.ndarray,
+        switch_confidence: float,
+        gaze_confidence: float = 1.0,
+        eeg_uncertainty: float = 0.0,
+    ) -> dict[str, Any]:
+        """Process one 0.5 s hop causally and return controller decision."""
+        p = np.asarray(probabilities, dtype=np.float64)
+        if p.ndim != 1 or p.shape[0] < 2:
+            raise ValueError(f"Expected 1D candidate probabilities with K>=2, got {p.shape}")
+        if not np.all(np.isfinite(p)) or np.any(p < 0.0):
+            raise ValueError("Candidate probabilities must be finite and non-negative")
+        total = float(p.sum())
+        if total <= 0.0:
+            raise ValueError("Probability mass must be positive")
+        p = p / total
+
+        if not np.all(np.isfinite([switch_confidence, gaze_confidence, eeg_uncertainty])):
+            raise ValueError("Confidence and uncertainty inputs must be finite")
+        sw_conf = float(np.clip(switch_confidence, 0.0, 1.0))
+        _g_conf = float(np.clip(gaze_confidence, 0.0, 1.0))
+        unc = float(np.clip(eeg_uncertainty, 0.0, 1.0))
+
+        if self.current_candidate is None:
+            self.current_candidate = int(np.argmax(p))
+            self.mode = ControllerMode.UNCERTAIN if unc > self.cfg.max_uncertainty else ControllerMode.STEADY
+            self.hops_since_switch = self.cfg.dwell_hops
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": None,
+                "change": False,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+
+        self.hops_since_switch += 1
+        candidate = int(np.argmax(p))
+
+        # Safety condition: hold previous candidate under high uncertainty
+        if unc > self.cfg.max_uncertainty:
+            self.mode = ControllerMode.UNCERTAIN
+            self.confirm_hops = 0
+            self.proposed_candidate = None
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": None,
+                "change": False,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+
+        if candidate == self.current_candidate or self.hops_since_switch < self.cfg.dwell_hops:
+            self.evidence_gap += 1
+            if self.evidence_gap > self.cfg.max_evidence_gap or candidate == self.current_candidate:
+                self.proposed_candidate = None
+                self.confirm_hops = 0
+                self.mode = ControllerMode.STEADY
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": None,
+                "change": False,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+
+        self.evidence_gap = 0
+        margin = float(p[candidate] - p[self.current_candidate])
+        fast_support = (sw_conf >= self.cfg.enter_threshold) and (margin >= self.cfg.margin_threshold)
+        if not fast_support:
+            self.mode = ControllerMode.STEADY
+            self.proposed_candidate = None
+            self.confirm_hops = 0
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": None,
+                "change": False,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+
+        if candidate != self.proposed_candidate:
+            self.proposed_candidate = candidate
+            self.confirm_hops = 0
+        self.confirm_hops += 1
+        self.mode = ControllerMode.SUSPECTED
+
+        if (sw_conf >= self.cfg.confirm_threshold) and (self.confirm_hops >= self.cfg.min_confirm_hops):
+            old_candidate = self.current_candidate
+            self.current_candidate = int(self.proposed_candidate)
+            self.mode = ControllerMode.CONFIRMED
+            self.proposed_candidate = None
+            self.confirm_hops = 0
+            self.hops_since_switch = 0
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": old_candidate,
+                "change": True,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
+
+        return {
+            "mode": self.mode.name,
+            "selected": self.current_candidate,
+            "previous": None,
+            "change": False,
+            "switch_confidence": sw_conf,
+            "gaze_confidence": _g_conf,
+            "eeg_uncertainty": unc,
+        }
+
+
+class HysteresisBaselineController:
+    """Simple margin + persistence hysteresis comparator."""
+
+    def __init__(self, margin: float = 0.08, min_hops: int = 3) -> None:
+        self.margin = float(margin)
+        self.min_hops = int(min_hops)
+        self.reset()
+
+    def reset(self) -> None:
+        self.current_candidate: int | None = None
+        self.proposed: int | None = None
+        self.streak = 0
+
+    def update(self, probabilities: np.ndarray) -> tuple[int, bool]:
+        p = np.asarray(probabilities, dtype=np.float64)
+        p = p / max(float(p.sum()), 1e-12)
+        if self.current_candidate is None:
+            self.current_candidate = int(np.argmax(p))
+            return self.current_candidate, False
+        cand = int(np.argmax(p))
+        if cand != self.current_candidate and (p[cand] - p[self.current_candidate]) >= self.margin:
+            if cand == self.proposed:
+                self.streak += 1
+            else:
+                self.proposed = cand
+                self.streak = 1
+            if self.streak >= self.min_hops:
+                self.current_candidate = cand
+                self.proposed = None
+                self.streak = 0
+                return self.current_candidate, True
+        else:
+            self.proposed = None
+            self.streak = 0
+        return self.current_candidate, False
+
+
+class CausalHMMController:
+    """Causal sticky HMM filter over ``K`` candidates."""
+
+    def __init__(self, k_cand: int = 4, hazard: float = 0.03) -> None:
+        self.k_cand = int(k_cand)
+        self.hazard = float(np.clip(hazard, 1e-5, 0.5))
+        self.reset()
+
+    def reset(self) -> None:
+        self.post = np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+        self.prev_sel: int | None = None
+
+    def update(self, probabilities: np.ndarray, hazard_boost: float = 0.0) -> tuple[int, bool]:
+        p_obs = np.clip(np.asarray(probabilities, dtype=np.float64), 1e-8, 1.0)
+        p_obs = p_obs / float(p_obs.sum())
+        h_t = float(np.clip(self.hazard + hazard_boost, 1e-5, 0.8))
+        stay = 1.0 - h_t
+        sw = h_t / max(1, self.k_cand - 1)
+        prior = stay * self.post + sw * (1.0 - self.post)
+        post = prior * p_obs
+        s = float(post.sum())
+        self.post = post / s if s > 0.0 else np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+        sel = int(np.argmax(self.post))
+        changed = self.prev_sel is not None and sel != self.prev_sel
+        self.prev_sel = sel
+        return sel, changed
+
+
+def compute_normalized_entropy(probabilities: np.ndarray) -> float:
+    """Return Shannon entropy normalized to ``[0, 1]`` for ``K`` candidates."""
+    p = np.asarray(probabilities, dtype=np.float64)
+    p = np.clip(p / max(float(p.sum()), 1e-12), 1e-12, 1.0)
+    k = len(p)
+    if k <= 1:
+        return 0.0
+    h = -float(np.sum(p * np.log(p)))
+    return float(np.clip(h / math.log(k), 0.0, 1.0))
+
+
+def compute_bounded_gain_update(
+    current_gains_db: np.ndarray,
+    selected_candidate: int,
+    *,
+    lam: float = 0.35,
+    target_db: float = 0.0,
+    suppress_db: float = -8.0,
+    max_step_db: float = 2.0,
+) -> np.ndarray:
+    """Apply bounded, smoothed per-speaker gain adaptation preserving ambient audibility."""
+    cur = np.asarray(current_gains_db, dtype=np.float64)
+    desired = np.full_like(cur, float(suppress_db))
+    desired[int(selected_candidate)] = float(target_db)
+    delta = np.clip(float(lam) * (desired - cur), -float(max_step_db), float(max_step_db))
+    return np.clip(cur + delta, float(suppress_db), float(target_db))
+
+
+def compute_event_switch_metrics(
+    steady_preds: np.ndarray,
+    steady_targets: np.ndarray,
+    sw_preds: np.ndarray,
+    sw_target_post: np.ndarray,
+    h_switch: np.ndarray,
+    *,
+    hop_sec: float = 0.5,
+) -> dict[str, float]:
+    """Compute product-level steady, event-FA/hr, latency, ESD, and recovery metrics."""
+    n_st, t_hops = steady_preds.shape
+    y_st_exp = np.broadcast_to(np.asarray(steady_targets, dtype=np.int64)[:, None], (n_st, t_hops))
+    acc_hop = float(np.mean(steady_preds == y_st_exp))
+
+    # Trial-level mode vote over 30s steady trial
+    acc_30s_hits = []
+    false_events = 0
+    for i in range(n_st):
+        vals, cnts = np.unique(steady_preds[i], return_counts=True)
+        acc_30s_hits.append(float(vals[int(np.argmax(cnts))] == int(steady_targets[i])))
+        false_events += int(np.sum(steady_preds[i, 1:] != steady_preds[i, :-1]))
+
+    total_steady_hours = max(1e-9, (n_st * t_hops * float(hop_sec)) / 3600.0)
+    fa_per_hour = float(false_events / total_steady_hours)
+
+    # Event latency, miss rate, Expected Switch Duration (Geirnaert et al. 2019), and post-switch accuracy
+    latencies: list[float] = []
+    esd_list: list[float] = []
+    misses = 0
+    hits_by_win: dict[str, list[np.ndarray]] = {"2_5s": [], "5_0s": [], "10_0s": []}
+    for i in range(sw_preds.shape[0]):
+        h0 = int(h_switch[i])
+        yt_b = int(sw_target_post[i])
+        post_seq = sw_preds[i, h0:]
+        max_post_sec = len(post_seq) * float(hop_sec)
+
+        for label, n_p in (("2_5s", 5), ("5_0s", 10), ("10_0s", 20)):
+            h1 = min(t_hops, h0 + n_p)
+            if h1 > h0:
+                hits_by_win[label].append((sw_preds[i, h0:h1] == yt_b).astype(np.float32))
+
+        # Detection: first hop post-switch where prediction matches post target for >= 2 consecutive hops
+        det_hop = None
+        for idx in range(len(post_seq)):
+            if int(post_seq[idx]) == yt_b:
+                if idx + 1 >= len(post_seq) or int(post_seq[idx + 1]) == yt_b:
+                    det_hop = idx
+                    break
+        if det_hop is not None:
+            lat = float((det_hop + 1) * hop_sec)
+            latencies.append(lat)
+            esd_list.append(lat)
+        else:
+            misses += 1
+            esd_list.append(max_post_sec)
+
+    miss_rate = float(misses / max(1, sw_preds.shape[0]))
+    p50_lat = float(np.percentile(latencies, 50)) if latencies else float("nan")
+    p90_lat = float(np.percentile(latencies, 90)) if latencies else float("nan")
+    p95_lat = float(np.percentile(latencies, 95)) if latencies else float("nan")
+
+    return {
+        "steady_acc_hop": acc_hop,
+        "steady_acc_30s": float(np.mean(acc_30s_hits)) if acc_30s_hits else 0.0,
+        "false_switches_per_hour": fa_per_hour,
+        "miss_rate": miss_rate,
+        "p50_latency_sec": p50_lat,
+        "p90_latency_sec": p90_lat,
+        "p95_latency_sec": p95_lat,
+        "expected_switch_duration_sec": float(np.mean(esd_list)) if esd_list else float("nan"),
+        "sw_2_5s_4way": float(np.mean(np.concatenate(hits_by_win["2_5s"]))) if hits_by_win["2_5s"] else 0.0,
+        "sw_5_0s_4way": float(np.mean(np.concatenate(hits_by_win["5_0s"]))) if hits_by_win["5_0s"] else 0.0,
+        "sw_10_0s_4way": float(np.mean(np.concatenate(hits_by_win["10_0s"]))) if hits_by_win["10_0s"] else 0.0,
+    }

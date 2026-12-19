@@ -136,7 +136,7 @@ def _train_multiscale_eeg_fold(
         for s0 in range(0, n_tr, int(batch_size)):
             b = perm[s0 : s0 + int(batch_size)]
             opt.zero_grad(set_to_none=True)
-            sel_hops = torch.randint(8, 60, (6,), generator=gen, device=device).tolist()
+            sel_hops = [2, 5, 11, 19] if eeg_tr_t.shape[1] <= 640 else [8, 18, 30, 45, 55]
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 h_sel = model.forward_all_hops(eeg_tr_t[b], aud_tr_t[b], hops_to_eval=sel_hops)
                 yb = y_tr_t[b].unsqueeze(1).unsqueeze(-1).expand(-1, h_sel.shape[1], h_sel.shape[3])
@@ -149,9 +149,10 @@ def _train_multiscale_eeg_fold(
 
         model.eval()
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            va_hops = [5, 11, 19] if eeg_va_t.shape[1] <= 640 else [15, 25, 35, 45, 55]
             va_mh = []
             for s0 in range(0, eeg_va_t.shape[0], int(batch_size)):
-                va_mh.append(model.forward_all_hops(eeg_va_t[s0 : s0 + int(batch_size)], aud_va_t[s0 : s0 + int(batch_size)], hops_to_eval=[15, 25, 35, 45, 55]))
+                va_mh.append(model.forward_all_hops(eeg_va_t[s0 : s0 + int(batch_size)], aud_va_t[s0 : s0 + int(batch_size)], hops_to_eval=va_hops))
             va_cat = torch.cat(va_mh, dim=0)
             yv = y_va_t.unsqueeze(1).unsqueeze(-1).expand(-1, va_cat.shape[1], va_cat.shape[3])
             vl = float(F.cross_entropy(va_cat.float().permute(0, 1, 3, 2).reshape(-1, va_cat.shape[2]), yv.reshape(-1)).item())
@@ -370,10 +371,14 @@ def run_exp05_regime(
                     chunks.append(np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0))
             return np.concatenate(chunks, axis=0)
 
-        # Train prefix-causal multi-scale EEG model (0.5s, 1s, 2s, 5s, 10s)
-        bs_eeg = 64 if device.type == "cuda" else 4
+        # Train prefix-causal multi-scale EEG model on 640-sample windows (~600 steps, 3x faster)
+        bs_eeg = 128 if device.type == "cuda" else 8
+        aud_tr_w = np.ascontiguousarray(np.transpose(aud_win[tr_idx], (0, 2, 3, 1)))
+        aud_va_w = np.ascontiguousarray(np.transpose(aud_win[va_idx], (0, 2, 3, 1)))
         ms_eeg = _train_multiscale_eeg_fold(
-            eeg_tr, aud_tr, y_tr, eeg_va, aud_va, y_va, device=device, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id
+            eeg_win[tr_idx], aud_tr_w, y_all[tr_idx],
+            eeg_win[va_idx], aud_va_w, y_all[va_idx],
+            device=device, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
         )
 
         # Raw 64 Hz splices (zero synthetic turns)
@@ -587,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--regime", type=str, choices=["loto", "loso", "both"], default="both")
     p.add_argument("--loso-group-size", type=int, default=4)
     p.add_argument("--seeds", type=str, default="42,100,2026")
-    p.add_argument("--eeg-epochs", type=int, default=5)
+    p.add_argument("--eeg-epochs", type=int, default=15)
     p.add_argument("--ten-epochs", type=int, default=12)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "v3_exp05_suite")
     args = p.parse_args(argv)

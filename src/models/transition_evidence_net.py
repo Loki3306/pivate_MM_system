@@ -339,13 +339,11 @@ def build_ten_features(
         g_conf_h = np.mean(gv_h, axis=1)
         i_conf_h = np.mean(iv_h, axis=1)
 
-        # Gaze yaw in head frame: atan2(x, z)
+        # Gaze yaw in head frame: atan2(x, z) — aligned with headset-frame speaker azimuths
         g_mean = np.sum(gaze_dir_head[:, t0:t1] * gv_h[:, :, None], axis=1) / np.maximum(np.sum(gv_h, axis=1, keepdims=True), 1e-6)
         eye_az = np.arctan2(g_mean[:, 0], g_mean[:, 2]) * (g_conf_h > 0.1).astype(np.float32)
-        head_yaw = np.mean(imu_rel_yaw[:, t0:t1], axis=1) * (i_conf_h > 0.1).astype(np.float32)
-        world_az = head_yaw + eye_az
 
-        cos_err = np.cos(world_az[:, None] - az_rad) * (g_conf_h[:, None] > 0.1).astype(np.float32)
+        cos_err = np.cos(eye_az[:, None] - az_rad) * (g_conf_h[:, None] > 0.1).astype(np.float32)
         world_gaze_cos[:, h, :] = cos_err
         if h > 0:
             e_spd = np.abs(np.arctan2(np.sin(eye_az - prev_eye_az), np.cos(eye_az - prev_eye_az))) / 0.5

@@ -420,6 +420,119 @@ class TransitionModulatedHMMController:
         return cand, True
 
 
+class TransitionState(Enum):
+    """Operational states for `DestinationAwareHMMController`."""
+
+    STEADY = auto()
+    SUSPECTED = auto()
+    IN_PROGRESS = auto()
+    CONFIRMED = auto()
+    UNCERTAIN = auto()
+
+
+class DestinationAwareHMMController:
+    """5-state causal HMM receiving steady `p_v3`, TEN `hazard_t`, and TEN `q_dest`."""
+
+    def __init__(
+        self,
+        k_cand: int = 4,
+        *,
+        base_hazard: float = 0.005,
+        hazard_gain: float = 0.45,
+        max_hazard: float = 0.65,
+        suspect_threshold: float = 0.35,
+        progress_threshold: float = 0.55,
+        min_hold_hops: int = 3,
+        anchor_hops: int = 4,
+        max_uncertainty: float = 0.985,
+    ) -> None:
+        self.k_cand = int(k_cand)
+        self.base_hazard = float(np.clip(base_hazard, 0.0, 0.99))
+        self.hazard_gain = float(max(0.0, hazard_gain))
+        self.max_hazard = float(np.clip(max_hazard, self.base_hazard, 0.99))
+        self.suspect_threshold = float(suspect_threshold)
+        self.progress_threshold = float(progress_threshold)
+        self.min_hold_hops = max(0, int(min_hold_hops))
+        self.anchor_hops = max(1, int(anchor_hops))
+        self.max_uncertainty = float(max_uncertainty)
+        self.reset()
+
+    def reset(self) -> None:
+        self.post = np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+        self.state = TransitionState.UNCERTAIN
+        self.current_candidate: int | None = None
+        self.hop_count = 0
+        self.hops_since_switch = 0
+
+    def update(
+        self,
+        p_steady: np.ndarray,
+        hazard_t: float,
+        q_dest: np.ndarray,
+    ) -> dict[str, Any]:
+        """Run one causal step with steady posterior, TEN hazard, and TEN destination."""
+        ps = np.asarray(p_steady, dtype=np.float64)
+        qd = np.asarray(q_dest, dtype=np.float64)
+        if ps.shape != (self.k_cand,) or qd.shape != (self.k_cand,):
+            raise ValueError(f"Expected length {self.k_cand}, got {ps.shape} and {qd.shape}")
+        if not (np.all(np.isfinite(ps)) and np.all(np.isfinite(qd)) and np.isfinite(hazard_t)):
+            raise ValueError("Inputs must be finite")
+        ps = np.clip(ps / max(float(ps.sum()), 1e-12), 1e-8, 1.0)
+        ps /= float(ps.sum())
+        qd = np.clip(qd / max(float(qd.sum()), 1e-12), 1e-8, 1.0)
+        qd /= float(qd.sum())
+
+        hz = float(np.clip(hazard_t, 0.0, 1.0))
+        h_eff = float(np.clip(self.base_hazard + self.hazard_gain * hz, self.base_hazard, self.max_hazard))
+
+        # Route transition mass directly toward TEN destination distribution q_dest
+        prior = (1.0 - h_eff) * self.post + h_eff * qd
+        w_q = float(np.clip(0.50 * hz, 0.0, 0.50))
+        obs = (1.0 - w_q) * ps + w_q * qd
+        post = prior * obs
+        s = float(post.sum())
+        self.post = post / s if s > 0.0 else np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+
+        unc = compute_normalized_entropy(self.post)
+        cand = int(np.argmax(self.post))
+        if self.current_candidate is None:
+            self.current_candidate = cand
+            self.hop_count = 1
+            self.hops_since_switch = self.min_hold_hops
+            self.state = TransitionState.UNCERTAIN if unc > self.max_uncertainty else TransitionState.STEADY
+            return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+
+        self.hop_count += 1
+        self.hops_since_switch += 1
+
+        if unc > self.max_uncertainty and hz < self.suspect_threshold:
+            self.state = TransitionState.UNCERTAIN
+            return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+
+        if self.hop_count < self.anchor_hops:
+            self.state = TransitionState.STEADY
+            return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+        if self.hop_count == self.anchor_hops and self.anchor_hops > 1:
+            changed = cand != self.current_candidate
+            if changed:
+                self.current_candidate = cand
+                self.hops_since_switch = 0
+            self.state = TransitionState.STEADY
+            return {"state": self.state.name, "selected": self.current_candidate, "change": changed}
+
+        if cand != self.current_candidate:
+            if self.hops_since_switch >= self.min_hold_hops and (hz >= self.progress_threshold or self.post[cand] > self.post[self.current_candidate] + 0.08):
+                self.current_candidate = cand
+                self.hops_since_switch = 0
+                self.state = TransitionState.CONFIRMED
+                return {"state": self.state.name, "selected": self.current_candidate, "change": True}
+            self.state = TransitionState.IN_PROGRESS if hz >= self.progress_threshold else TransitionState.SUSPECTED
+            return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+
+        self.state = TransitionState.SUSPECTED if hz >= self.suspect_threshold else TransitionState.STEADY
+        return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+
+
 def compute_normalized_entropy(probabilities: np.ndarray) -> float:
     """Return Shannon entropy normalized to ``[0, 1]`` for ``K`` candidates."""
     p = np.asarray(probabilities, dtype=np.float64)

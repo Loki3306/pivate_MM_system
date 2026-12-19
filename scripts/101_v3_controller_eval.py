@@ -2,15 +2,16 @@
 
 Loads frozen, validation-calibrated `V3RichLatentUnifiedNet` checkpoints from
 EXP-01 (`scripts/99_v3_unified_multimodal_train.py --steady-only`) and evaluates
-5 causal decision controllers on MAESTRO steady + MAESTRO raw-splice stress tests:
+6 causal decision controllers on MAESTRO steady + MAESTRO raw-splice stress tests:
 
   1. `v3_argmax`          : Raw calibrated V3 argmax (reference)
   2. `v3_hysteresis`      : Margin + persistence hysteresis baseline
   3. `v3_causal_hmm`      : Sticky causal HMM persistence baseline
-  4. `v3_ctrl_eeg2s`      : 4-state `CausalAttentionController` (fast 2s EEG only)
-  5. `v3_ctrl_multimodal` : 4-state `CausalAttentionController` (2s EEG + Gaze + IMU)
+  4. `v3_transition_hmm`  : Transition-modulated sticky Bayesian HMM (EEG + Gaze + IMU)
+  5. `v3_ctrl_eeg2s`      : 4-state `CausalAttentionController` (fast 2s EEG only)
+  6. `v3_ctrl_multimodal` : 4-state `CausalAttentionController` (2s EEG + Gaze + IMU)
 
-For variants 4 & 5, a tiny frozen-backbone transition estimator (~100 params) is
+For variants 4, 5 & 6, a tiny frozen-backbone transition estimator (~100 params) is
 fitted purely on `tr`/`va` trajectories without updating any `V3` weights.
 
 Usage:
@@ -51,6 +52,7 @@ from src.deployment.attention_controller import (
     CausalAttentionController,
     CausalHMMController,
     HysteresisBaselineController,
+    TransitionModulatedHMMController,
     compute_bounded_gain_update,
     compute_event_switch_metrics,
     compute_normalized_entropy,
@@ -172,6 +174,22 @@ def fit_transition_detector(
     return model
 
 
+def _blend_fast_posterior(
+    p_v3_t: np.ndarray,
+    p_fast_eeg_t: np.ndarray,
+    p_fast_gaze_t: np.ndarray,
+    g_conf: float,
+    sw_conf: float,
+    *,
+    fast_weight: float,
+    include_gaze_imu: bool,
+) -> np.ndarray:
+    """Blend steady V3 posterior with fast evidence proportional to causal switch confidence."""
+    fast_p = (1.0 - 0.5 * g_conf) * p_fast_eeg_t + (0.5 * g_conf) * p_fast_gaze_t if include_gaze_imu else p_fast_eeg_t
+    w_fast = fast_weight * sw_conf
+    return (1.0 - w_fast) * p_v3_t + w_fast * fast_p
+
+
 def _rollout_strategy(
     strategy: str,
     x_np: np.ndarray,
@@ -213,19 +231,47 @@ def _rollout_strategy(
                 ng = compute_bounded_gain_update(gains, sel)
                 slew_steps.append(float(np.max(np.abs(ng - gains))))
                 gains = ng
+        elif strategy == "v3_transition_hmm":
+            hmm = TransitionModulatedHMMController(
+                k_cand=k_cand,
+                base_hazard=0.005,
+                hazard_gain=0.35,
+                max_hazard=0.45,
+                min_hold_hops=2,
+                warmup_hops=4,
+            )
+            for t in range(t_hops):
+                sw_c = float(sw_conf_seq[i, t])
+                gc = float(g_conf_all[i, t]) if include_gaze_imu else 0.0
+                p_eff = _blend_fast_posterior(
+                    p_v3[i, t],
+                    p_fast_eeg[i, t],
+                    p_fast_gaze[i, t],
+                    gc,
+                    sw_c,
+                    fast_weight=0.45,
+                    include_gaze_imu=include_gaze_imu,
+                )
+                sel, _ = hmm.update(p_eff, switch_confidence=sw_c)
+                preds[i, t] = sel
+                ng = compute_bounded_gain_update(gains, sel)
+                slew_steps.append(float(np.max(np.abs(ng - gains))))
+                gains = ng
         elif strategy in ("v3_ctrl_eeg2s", "v3_ctrl_multimodal"):
             ctrl = CausalAttentionController(ctrl_cfg or AttentionControllerConfig())
             for t in range(t_hops):
                 sw_c = float(sw_conf_seq[i, t])
                 gc = float(g_conf_all[i, t]) if include_gaze_imu else 0.0
                 unc = compute_normalized_entropy(p_v3[i, t])
-                if include_gaze_imu:
-                    fast_p = (1.0 - 0.5 * gc) * p_fast_eeg[i, t] + (0.5 * gc) * p_fast_gaze[i, t]
-                else:
-                    fast_p = p_fast_eeg[i, t]
-                # Blend steady V3 posterior with fast channel only proportional to causal switch evidence
-                w_fast = 0.55 * sw_c
-                p_eff = (1.0 - w_fast) * p_v3[i, t] + w_fast * fast_p
+                p_eff = _blend_fast_posterior(
+                    p_v3[i, t],
+                    p_fast_eeg[i, t],
+                    p_fast_gaze[i, t],
+                    gc,
+                    sw_c,
+                    fast_weight=0.55,
+                    include_gaze_imu=include_gaze_imu,
+                )
                 res = ctrl.update(p_eff, switch_confidence=sw_c, gaze_confidence=gc, eeg_uncertainty=unc)
                 sel = int(res["selected"])
                 preds[i, t] = sel
@@ -235,6 +281,48 @@ def _rollout_strategy(
         else:
             raise ValueError(f"Unknown strategy: {strategy}")
     return preds, float(np.mean(slew_steps)) if slew_steps else 0.0
+
+
+def check_zero_all_controller_invariance(
+    models: list[V3RichLatentUnifiedNet],
+    x_te: np.ndarray,
+    y_te: np.ndarray,
+    *,
+    temperature: float,
+    device: torch.device,
+    det: CausalTransitionDetector | None = None,
+) -> dict[str, float]:
+    """Verify zeroed inputs yield candidate-uniform logits and non-switching controllers."""
+    n_sub = min(4, len(x_te))
+    if n_sub == 0 or not models:
+        return {"max_spread": 0.0, "trans_hmm_acc": 0.0, "ctrl_mm_acc": 0.0, "ctrl_mm_fa_hr": 0.0}
+    x_zero = np.zeros_like(x_te[:n_sub], dtype=np.float32)
+    y_sub = np.asarray(y_te[:n_sub], dtype=np.int64)
+    xt = torch.from_numpy(x_zero).to(device=device, dtype=torch.float32)
+    with torch.no_grad():
+        lgs = [mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in models]
+    lg_zero = np.mean(lgs, axis=0)
+    max_spread = float(np.max(np.abs(lg_zero - np.mean(lg_zero, axis=-1, keepdims=True))))
+    p_zero = softmax_np(lg_zero, temperature)
+
+    if det is not None:
+        with torch.no_grad():
+            f_zero = extract_transition_features(x_zero, p_zero, include_gaze_imu=True)
+            sw_zero = torch.sigmoid(det(torch.from_numpy(f_zero))).numpy()
+    else:
+        sw_zero = np.zeros(p_zero.shape[:2], dtype=np.float32)
+
+    h_dummy = np.zeros(n_sub, dtype=np.int64)
+    pr_hmm, _ = _rollout_strategy("v3_transition_hmm", x_zero, p_zero, sw_zero, include_gaze_imu=True)
+    pr_ctrl, _ = _rollout_strategy("v3_ctrl_multimodal", x_zero, p_zero, sw_zero, include_gaze_imu=True)
+    m_hmm = compute_event_switch_metrics(pr_hmm, y_sub, pr_hmm, y_sub, h_dummy)
+    m_ctrl = compute_event_switch_metrics(pr_ctrl, y_sub, pr_ctrl, y_sub, h_dummy)
+    return {
+        "max_spread": max_spread,
+        "trans_hmm_acc": float(m_hmm["steady_acc_hop"]),
+        "ctrl_mm_acc": float(m_ctrl["steady_acc_hop"]),
+        "ctrl_mm_fa_hr": float(m_ctrl["false_switches_per_hour"]),
+    }
 
 
 def evaluate_controllers_regime(
@@ -249,15 +337,23 @@ def evaluate_controllers_regime(
     seeds: list[int],
     device: torch.device,
 ) -> dict[str, Any]:
-    """Evaluate all 5 controller strategies for one CV regime."""
+    """Evaluate all 6 controller strategies for one CV regime."""
     cal_path = ckpt_dir / "v3_calibration.json"
     cal_data = json.loads(cal_path.read_text(encoding="utf-8")).get("folds", {}) if cal_path.exists() else {}
 
-    strat_names = ["v3_argmax", "v3_hysteresis", "v3_causal_hmm", "v3_ctrl_eeg2s", "v3_ctrl_multimodal"]
+    strat_names = [
+        "v3_argmax",
+        "v3_hysteresis",
+        "v3_causal_hmm",
+        "v3_transition_hmm",
+        "v3_ctrl_eeg2s",
+        "v3_ctrl_multimodal",
+    ]
     agg: dict[str, dict[str, list[np.ndarray]]] = {
         s: {"st_pred": [], "st_y": [], "sw_pred": [], "sw_y": [], "h_sw": [], "slew": []} for s in strat_names
     }
     raw_nlls, cal_nlls, cal_eces = [], [], []
+    zero_all_check: dict[str, float] | None = None
 
     for fold_id, _fname, tr_idx, va_idx, te_idx in splits:
         x_tr, y_tr, _, _ = s99.build_trial_trajectories_v3(win_feats, y_all, subjects, trial_ids, tr_idx)
@@ -326,7 +422,7 @@ def evaluate_controllers_regime(
         y_sw_tr = np.concatenate([np.zeros((x_tr.shape[0], x_tr.shape[1]), dtype=np.float32), _sw_targets(x_tr_sw.shape[0], x_tr_sw.shape[1], h_tr_sw)], axis=0)
         y_sw_va = np.concatenate([np.zeros((x_va.shape[0], x_va.shape[1]), dtype=np.float32), _sw_targets(x_va_sw.shape[0], x_va_sw.shape[1], h_va_sw)], axis=0)
 
-        for use_gi, strat in ((False, "v3_ctrl_eeg2s"), (True, "v3_ctrl_multimodal")):
+        for use_gi, strats in ((False, ("v3_ctrl_eeg2s",)), (True, ("v3_transition_hmm", "v3_ctrl_multimodal"))):
             f_tr = np.concatenate([extract_transition_features(x_tr, p_tr_st, include_gaze_imu=use_gi), extract_transition_features(x_tr_sw, p_tr_sw, include_gaze_imu=use_gi)], axis=0)
             f_va = np.concatenate([extract_transition_features(x_va, p_va_st, include_gaze_imu=use_gi), extract_transition_features(x_va_sw, p_va_sw, include_gaze_imu=use_gi)], axis=0)
             det = fit_transition_detector(f_tr, y_sw_tr, f_va, y_sw_va, seed=seeds[0] + fold_id)
@@ -336,14 +432,20 @@ def evaluate_controllers_regime(
                 sw_st_c = torch.sigmoid(det(torch.from_numpy(f_te_st))).numpy()
                 sw_sw_c = torch.sigmoid(det(torch.from_numpy(f_te_sw))).numpy()
 
-            pr_st, sl_st = _rollout_strategy(strat, x_te, p_te_st, sw_st_c, include_gaze_imu=use_gi)
-            pr_sw, sl_sw = _rollout_strategy(strat, x_te_sw, p_te_sw, sw_sw_c, include_gaze_imu=use_gi)
-            agg[strat]["st_pred"].append(pr_st)
-            agg[strat]["st_y"].append(y_te)
-            agg[strat]["sw_pred"].append(pr_sw)
-            agg[strat]["sw_y"].append(y_te_post)
-            agg[strat]["h_sw"].append(h_te_sw)
-            agg[strat]["slew"].append(np.array([0.5 * (sl_st + sl_sw)]))
+            if use_gi and zero_all_check is None:
+                zero_all_check = check_zero_all_controller_invariance(
+                    models, x_te, y_te, temperature=temp_t, device=device, det=det
+                )
+
+            for strat in strats:
+                pr_st, sl_st = _rollout_strategy(strat, x_te, p_te_st, sw_st_c, include_gaze_imu=use_gi)
+                pr_sw, sl_sw = _rollout_strategy(strat, x_te_sw, p_te_sw, sw_sw_c, include_gaze_imu=use_gi)
+                agg[strat]["st_pred"].append(pr_st)
+                agg[strat]["st_y"].append(y_te)
+                agg[strat]["sw_pred"].append(pr_sw)
+                agg[strat]["sw_y"].append(y_te_post)
+                agg[strat]["h_sw"].append(h_te_sw)
+                agg[strat]["slew"].append(np.array([0.5 * (sl_st + sl_sw)]))
 
         zeros_st = np.zeros(p_te_st.shape[:2], dtype=np.float32)
         zeros_sw = np.zeros(p_te_sw.shape[:2], dtype=np.float32)
@@ -363,6 +465,9 @@ def evaluate_controllers_regime(
             "cal_nll": float(np.mean(cal_nlls)),
             "cal_ece_10": float(np.mean(cal_eces)),
         },
+        "zero_all_check": zero_all_check
+        if zero_all_check is not None
+        else {"max_spread": 0.0, "trans_hmm_acc": 0.0, "ctrl_mm_acc": 0.0, "ctrl_mm_fa_hr": 0.0},
         "strategies": {},
     }
     for strat in strat_names:
@@ -425,8 +530,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["regimes"][rname] = res
         cal = res["calibration"]
+        zchk = res.get("zero_all_check", {})
         print(
-            f"\n=== EXP-03/04 CONTROLLER MATRIX [{rname.upper()}] (NLL {cal['raw_nll']:.4f}->{cal['cal_nll']:.4f}, ECE {cal['cal_ece_10']:.4f}) ===\n"
+            f"\n=== EXP-03/04 CONTROLLER MATRIX [{rname.upper()}] "
+            f"(NLL {cal['raw_nll']:.4f}->{cal['cal_nll']:.4f}, ECE {cal['cal_ece_10']:.4f}, "
+            f"zero_all spread={zchk.get('max_spread', float('nan')):.2e} "
+            f"trans_hmm={zchk.get('trans_hmm_acc', float('nan')):.4f} "
+            f"ctrl_mm={zchk.get('ctrl_mm_acc', float('nan')):.4f} "
+            f"FA/hr={zchk.get('ctrl_mm_fa_hr', float('nan')):.1f}) ===\n"
             f"  {'Strategy':<20} | {'30s 4w':>7} {'Hop 4w':>7} | {'FA/hr':>7} {'Miss%':>6} {'P50(s)':>6} {'P95(s)':>6} {'ESD(s)':>6} | {'SW2.5':>6} {'SW5.0':>6} {'SW10':>6} | {'Slew':>5}"
         )
         print("  " + "-" * 116)

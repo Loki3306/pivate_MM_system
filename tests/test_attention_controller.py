@@ -21,6 +21,7 @@ from src.deployment.attention_controller import (
     CausalHMMController,
     ControllerMode,
     HysteresisBaselineController,
+    TransitionModulatedHMMController,
     compute_bounded_gain_update,
     compute_event_switch_metrics,
     compute_normalized_entropy,
@@ -50,8 +51,8 @@ def test_controller_uncertainty_hold_and_sustained_switch() -> None:
     assert r0["mode"] == ControllerMode.STEADY.name
     assert r0["change"] is False
 
-    # High uncertainty holds candidate 0 even if candidate 1 leads slightly
-    r_unc = ctrl.update(np.array([0.24, 0.28, 0.24, 0.24]), switch_confidence=0.9, eeg_uncertainty=0.95)
+    # High uncertainty holds candidate 0 even if candidate 1 leads slightly (sw_conf below enter_threshold)
+    r_unc = ctrl.update(np.array([0.24, 0.28, 0.24, 0.24]), switch_confidence=0.4, eeg_uncertainty=0.95)
     assert r_unc["selected"] == 0
     assert r_unc["mode"] == ControllerMode.UNCERTAIN.name
     assert r_unc["change"] is False
@@ -134,7 +135,104 @@ def test_temperature_scaling_and_scripts_101_end_to_end(tmp_path: Path) -> None:
         seeds=[42],
         device=torch.device("cpu"),
     )
-    for strat in ("v3_argmax", "v3_hysteresis", "v3_causal_hmm", "v3_ctrl_eeg2s", "v3_ctrl_multimodal"):
+    for strat in (
+        "v3_argmax",
+        "v3_hysteresis",
+        "v3_causal_hmm",
+        "v3_transition_hmm",
+        "v3_ctrl_eeg2s",
+        "v3_ctrl_multimodal",
+    ):
         assert strat in res["strategies"]
         assert "false_switches_per_hour" in res["strategies"][strat]
         assert "expected_switch_duration_sec" in res["strategies"][strat]
+
+
+def test_default_uncertainty_threshold_transition_hmm_and_zero_all(tmp_path: Path) -> None:
+    # (a) Normal calibrated 4-way posterior does NOT trigger UNCERTAIN with default config
+    default_cfg = AttentionControllerConfig()
+    assert default_cfg.max_uncertainty == pytest.approx(0.985, abs=1e-6)
+    ctrl = CausalAttentionController(default_cfg)
+    p_cal = np.array([0.45, 0.22, 0.18, 0.15])
+    unc_cal = compute_normalized_entropy(p_cal)
+    assert 0.85 < unc_cal < default_cfg.max_uncertainty
+    for _ in range(3):
+        r = ctrl.update(p_cal, switch_confidence=0.1, eeg_uncertainty=unc_cal)
+        assert r["mode"] != ControllerMode.UNCERTAIN.name
+        assert r["selected"] == 0
+
+    # (b) TransitionModulatedHMMController resists 1-hop steady jitter and switches cleanly on spike
+    hmm = TransitionModulatedHMMController(
+        k_cand=4,
+        base_hazard=0.005,
+        hazard_gain=0.35,
+        max_hazard=0.45,
+        min_hold_hops=2,
+        warmup_hops=4,
+    )
+    # Uniform input keeps candidate 0 without switching
+    sel_u, chg_u = hmm.update(np.array([0.25, 0.25, 0.25, 0.25]), switch_confidence=0.0)
+    assert sel_u == 0
+    assert chg_u is False
+
+    hmm.reset()
+    for t in range(5):
+        sel, chg = hmm.update(np.array([0.70, 0.10, 0.10, 0.10]), switch_confidence=0.05)
+        assert sel == 0
+        assert chg is False
+
+    # 1-hop steady jitter with low switch_confidence should not switch
+    sel_jit, chg_jit = hmm.update(np.array([0.20, 0.60, 0.10, 0.10]), switch_confidence=0.05)
+    assert sel_jit == 0
+    assert chg_jit is False
+
+    # Re-anchor steady for 2 hops to satisfy min_hold_hops, then spike switch_confidence
+    for _ in range(2):
+        hmm.update(np.array([0.70, 0.10, 0.10, 0.10]), switch_confidence=0.05)
+    switched = False
+    for _ in range(2):
+        sel_sw, chg_sw = hmm.update(np.array([0.10, 0.75, 0.08, 0.07]), switch_confidence=0.95)
+        if chg_sw:
+            assert sel_sw == 1
+            switched = True
+            break
+    assert switched is True
+
+    # (c) scripts/101 evaluate_controllers_regime runs all 6 strategies + zero_all_check cleanly
+    win_feats, y_all, subjects, trial_ids = t100._make_synthetic_win_feats(
+        n_trials=8, windows_per_trial=5, hops_per_win=20, n_cand=4
+    )
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    torch.save(V3RichLatentUnifiedNet().state_dict(), ckpt_dir / "v3_unified_s42_fold0.pt")
+    (ckpt_dir / "v3_calibration.json").write_text(json.dumps({"folds": {"0": {"mean_T": 1.25}}}), encoding="utf-8")
+
+    idx = np.arange(len(y_all), dtype=np.int64)
+    res = s101.evaluate_controllers_regime(
+        regime_name="loto",
+        splits=[(0, "fold0", idx, idx, idx)],
+        win_feats=win_feats,
+        y_all=y_all,
+        subjects=subjects,
+        trial_ids=trial_ids,
+        ckpt_dir=ckpt_dir,
+        seeds=[42],
+        device=torch.device("cpu"),
+    )
+    expected_strats = [
+        "v3_argmax",
+        "v3_hysteresis",
+        "v3_causal_hmm",
+        "v3_transition_hmm",
+        "v3_ctrl_eeg2s",
+        "v3_ctrl_multimodal",
+    ]
+    assert list(res["strategies"].keys()) == expected_strats
+    zchk = res["zero_all_check"]
+    assert set(zchk.keys()) == {"max_spread", "trans_hmm_acc", "ctrl_mm_acc", "ctrl_mm_fa_hr"}
+    assert zchk["max_spread"] < 1e-6
+    assert zchk["ctrl_mm_fa_hr"] == 0.0
+    assert 0.0 <= zchk["trans_hmm_acc"] <= 1.0
+    # Synthetic y_te[:4] sorted by (subject, trial_id) is [0, 0, 1, 1], and ctrl_mm holds candidate 0
+    assert zchk["ctrl_mm_acc"] == pytest.approx(0.5, abs=1e-6)

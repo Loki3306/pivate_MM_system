@@ -11,7 +11,8 @@ from event-driven candidate switching and bounded audio gain adaptation:
   - ``UNCERTAIN``: high neural uncertainty holds the previous safe candidate.
 
 Also provides ``HysteresisBaselineController``, ``CausalHMMController``,
-``compute_bounded_gain_update``, and ``compute_event_switch_metrics``
+``TransitionModulatedHMMController``, ``compute_bounded_gain_update``, and
+``compute_event_switch_metrics``
 (reporting event-level ``false_switches_per_hour``, ``P50/P90/P95`` latency,
 ``expected_switch_duration_sec``, and ``SW2.5s/5.0s/10.0s`` accuracy).
 """
@@ -47,7 +48,7 @@ class AttentionControllerConfig:
     dwell_hops: int = 4
     warmup_hops: int = 4
     slow_override_margin: float = 0.10
-    max_uncertainty: float = 0.85
+    max_uncertainty: float = 0.985
 
 
 class CausalAttentionController:
@@ -89,10 +90,11 @@ class CausalAttentionController:
         sw_conf = float(np.clip(switch_confidence, 0.0, 1.0))
         _g_conf = float(np.clip(gaze_confidence, 0.0, 1.0))
         unc = float(np.clip(eeg_uncertainty, 0.0, 1.0))
+        is_uncertain = (unc > self.cfg.max_uncertainty) and (sw_conf < self.cfg.enter_threshold)
 
         if self.current_candidate is None:
             self.current_candidate = int(np.argmax(p))
-            self.mode = ControllerMode.UNCERTAIN if unc > self.cfg.max_uncertainty else ControllerMode.STEADY
+            self.mode = ControllerMode.UNCERTAIN if is_uncertain else ControllerMode.STEADY
             self.hops_since_switch = self.cfg.dwell_hops
             self.hop_count = 1
             return {
@@ -110,7 +112,7 @@ class CausalAttentionController:
         candidate = int(np.argmax(p))
 
         # Warmup anchor settlement during first few hops (when initial window is noisy)
-        if self.hop_count <= self.cfg.warmup_hops and unc <= self.cfg.max_uncertainty:
+        if self.hop_count <= self.cfg.warmup_hops and not is_uncertain:
             prev = self.current_candidate
             self.current_candidate = candidate
             self.mode = ControllerMode.STEADY
@@ -124,8 +126,8 @@ class CausalAttentionController:
                 "eeg_uncertainty": unc,
             }
 
-        # Safety condition: hold previous candidate under high uncertainty
-        if unc > self.cfg.max_uncertainty:
+        # Safety condition: hold previous candidate under high uncertainty without switch evidence
+        if is_uncertain:
             self.mode = ControllerMode.UNCERTAIN
             self.confirm_hops = 0
             self.proposed_candidate = None
@@ -271,6 +273,86 @@ class CausalHMMController:
         changed = self.prev_sel is not None and sel != self.prev_sel
         self.prev_sel = sel
         return sel, changed
+
+
+class TransitionModulatedHMMController:
+    """Causal sticky HMM filter with transition-confidence-modulated hazard and hold."""
+
+    def __init__(
+        self,
+        k_cand: int = 4,
+        base_hazard: float = 0.005,
+        hazard_gain: float = 0.35,
+        max_hazard: float = 0.45,
+        min_hold_hops: int = 2,
+        warmup_hops: int = 4,
+    ) -> None:
+        self.k_cand = int(k_cand)
+        if self.k_cand < 2:
+            raise ValueError(f"Expected k_cand >= 2, got {k_cand}")
+        self.base_hazard = float(np.clip(base_hazard, 0.0, 0.99))
+        self.hazard_gain = float(max(0.0, hazard_gain))
+        self.max_hazard = float(np.clip(max_hazard, self.base_hazard, 0.99))
+        self.min_hold_hops = max(0, int(min_hold_hops))
+        self.warmup_hops = max(0, int(warmup_hops))
+        self.reset()
+
+    def reset(self) -> None:
+        """Reset posterior to uniform prior and clear hop counters."""
+        self.post = np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+        self.prev_sel: int | None = None
+        self.hop_count = 0
+        self.hops_since_switch = 0
+
+    def update(self, probabilities: np.ndarray, switch_confidence: float = 0.0) -> tuple[int, bool]:
+        """Run one causal transition-modulated sticky HMM update step."""
+        p_raw = np.asarray(probabilities, dtype=np.float64)
+        if p_raw.ndim != 1 or p_raw.shape[0] != self.k_cand:
+            raise ValueError(f"Expected 1D probabilities of length {self.k_cand}, got {p_raw.shape}")
+        if not np.all(np.isfinite(p_raw)) or np.any(p_raw < 0.0):
+            raise ValueError("Candidate probabilities must be finite and non-negative")
+        total = float(p_raw.sum())
+        if total <= 0.0:
+            raise ValueError("Probability mass must be positive")
+        if not np.isfinite(switch_confidence):
+            raise ValueError("switch_confidence must be finite")
+
+        p_obs = np.clip(p_raw / total, 1e-8, 1.0)
+        p_obs = p_obs / float(p_obs.sum())
+
+        sw_conf = float(np.clip(switch_confidence, 0.0, 1.0))
+        h_t = float(np.clip(self.base_hazard + self.hazard_gain * sw_conf, self.base_hazard, self.max_hazard))
+        stay = 1.0 - h_t
+        sw = h_t / max(1, self.k_cand - 1)
+        prior = stay * self.post + sw * (1.0 - self.post)
+        post = prior * p_obs
+        s = float(post.sum())
+        self.post = post / s if s > 0.0 else np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+
+        cand = int(np.argmax(self.post))
+        if self.prev_sel is None:
+            self.prev_sel = cand
+            self.hop_count = 1
+            self.hops_since_switch = self.min_hold_hops
+            return cand, False
+
+        self.hop_count += 1
+        self.hops_since_switch += 1
+
+        if self.hop_count <= self.warmup_hops:
+            changed = cand != self.prev_sel
+            self.prev_sel = cand
+            return cand, changed
+
+        if cand == self.prev_sel:
+            return self.prev_sel, False
+
+        if self.hops_since_switch < self.min_hold_hops:
+            return self.prev_sel, False
+
+        self.prev_sel = cand
+        self.hops_since_switch = 0
+        return cand, True
 
 
 def compute_normalized_entropy(probabilities: np.ndarray) -> float:

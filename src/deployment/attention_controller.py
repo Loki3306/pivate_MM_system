@@ -448,6 +448,69 @@ def compute_bounded_gain_update(
     return np.clip(cur + delta, float(suppress_db), float(target_db))
 
 
+def simulate_gain_trajectory(
+    preds: np.ndarray,
+    k_cand: int = 4,
+    *,
+    lam: float = 0.35,
+    target_db: float = 0.0,
+    suppress_db: float = -8.0,
+    max_step_db: float = 2.0,
+) -> dict[str, float]:
+    """Run identical bounded gain smoothing over `(N, T)` predicted speaker indices."""
+    arr = np.asarray(preds, dtype=np.int64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return {
+            "mean_max_channel_gain_step_db_per_hop": 0.0,
+            "mean_abs_channel_gain_step_db_per_hop": 0.0,
+        }
+    max_steps: list[float] = []
+    mean_steps: list[float] = []
+    for i in range(arr.shape[0]):
+        gains = np.zeros(int(k_cand), dtype=np.float64)
+        for t in range(arr.shape[1]):
+            ng = compute_bounded_gain_update(
+                gains,
+                int(arr[i, t]),
+                lam=lam,
+                target_db=target_db,
+                suppress_db=suppress_db,
+                max_step_db=max_step_db,
+            )
+            diff = np.abs(ng - gains)
+            max_steps.append(float(np.max(diff)))
+            mean_steps.append(float(np.mean(diff)))
+            gains = ng
+    return {
+        "mean_max_channel_gain_step_db_per_hop": float(np.mean(max_steps)),
+        "mean_abs_channel_gain_step_db_per_hop": float(np.mean(mean_steps)),
+    }
+
+
+def _count_debounced_events(seq: np.ndarray, min_run_hops: int = 2) -> int:
+    """Count distinct speaker changes where each new speaker persists `>= min_run_hops` hops."""
+    if len(seq) < min_run_hops:
+        return 0
+    stable_curr: int | None = None
+    run_cand: int | None = None
+    run_len = 0
+    events = 0
+    for val in seq:
+        c = int(val)
+        if c == run_cand:
+            run_len += 1
+        else:
+            run_cand = c
+            run_len = 1
+        if run_len >= min_run_hops:
+            if stable_curr is None:
+                stable_curr = c
+            elif c != stable_curr:
+                events += 1
+                stable_curr = c
+    return events
+
+
 def compute_event_switch_metrics(
     steady_preds: np.ndarray,
     steady_targets: np.ndarray,
@@ -457,26 +520,29 @@ def compute_event_switch_metrics(
     *,
     hop_sec: float = 0.5,
 ) -> dict[str, float]:
-    """Compute product-level steady, event-FA/hr, latency, ESD, and recovery metrics."""
+    """Compute product-level steady, debounced/undebounced FA/hr, latency, ESD, and recovery metrics."""
     n_st, t_hops = steady_preds.shape
     y_st_exp = np.broadcast_to(np.asarray(steady_targets, dtype=np.int64)[:, None], (n_st, t_hops))
     acc_hop = float(np.mean(steady_preds == y_st_exp))
 
-    # Trial-level mode vote over 30s steady trial
+    # Trial-level mode vote over 30s steady trial + undebounced vs debounced steady changes
     acc_30s_hits = []
-    false_events = 0
+    false_flips = 0
+    debounced_events = 0
     post_anchor_events = 0
     anchor_h = min(4, max(0, t_hops - 1))
     for i in range(n_st):
         vals, cnts = np.unique(steady_preds[i], return_counts=True)
         acc_30s_hits.append(float(vals[int(np.argmax(cnts))] == int(steady_targets[i])))
         flips = steady_preds[i, 1:] != steady_preds[i, :-1]
-        false_events += int(np.sum(flips))
+        false_flips += int(np.sum(flips))
         post_anchor_events += int(np.sum(flips[anchor_h:]))
+        debounced_events += _count_debounced_events(steady_preds[i], min_run_hops=2)
 
     total_steady_hours = max(1e-9, (n_st * t_hops * float(hop_sec)) / 3600.0)
     post_anchor_hours = max(1e-9, (n_st * max(1, t_hops - anchor_h) * float(hop_sec)) / 3600.0)
-    fa_per_hour = float(false_events / total_steady_hours)
+    undebounced_flips_per_hour = float(false_flips / total_steady_hours)
+    debounced_events_per_hour = float(debounced_events / total_steady_hours)
     post_anchor_fa_per_hour = float(post_anchor_events / post_anchor_hours)
 
     # Event latency, miss rate, Expected Switch Duration (Geirnaert et al. 2019), and post-switch accuracy
@@ -484,6 +550,7 @@ def compute_event_switch_metrics(
     esd_list: list[float] = []
     misses = 0
     hits_by_win: dict[str, list[np.ndarray]] = {"2_5s": [], "5_0s": [], "10_0s": []}
+    per_trans_by_win: dict[str, list[float]] = {"2_5s": [], "5_0s": [], "10_0s": []}
     for i in range(sw_preds.shape[0]):
         h0 = int(h_switch[i])
         yt_b = int(sw_target_post[i])
@@ -493,15 +560,16 @@ def compute_event_switch_metrics(
         for label, n_p in (("2_5s", 5), ("5_0s", 10), ("10_0s", 20)):
             h1 = min(t_hops, h0 + n_p)
             if h1 > h0:
-                hits_by_win[label].append((sw_preds[i, h0:h1] == yt_b).astype(np.float32))
+                seg = (sw_preds[i, h0:h1] == yt_b).astype(np.float32)
+                hits_by_win[label].append(seg)
+                per_trans_by_win[label].append(float(np.mean(seg)))
 
-        # Detection: first hop post-switch where prediction matches post target for >= 2 consecutive hops
+        # Strictly require >= 2 consecutive correct hops inside post_seq (no final-hop relaxation)
         det_hop = None
-        for idx in range(len(post_seq)):
-            if int(post_seq[idx]) == yt_b:
-                if idx + 1 >= len(post_seq) or int(post_seq[idx + 1]) == yt_b:
-                    det_hop = idx
-                    break
+        for idx in range(len(post_seq) - 1):
+            if int(post_seq[idx]) == yt_b and int(post_seq[idx + 1]) == yt_b:
+                det_hop = idx
+                break
         if det_hop is not None:
             lat = float((det_hop + 1) * hop_sec)
             latencies.append(lat)
@@ -518,7 +586,9 @@ def compute_event_switch_metrics(
     return {
         "steady_acc_hop": acc_hop,
         "steady_acc_30s": float(np.mean(acc_30s_hits)) if acc_30s_hits else 0.0,
-        "false_switches_per_hour": fa_per_hour,
+        "false_switches_per_hour": undebounced_flips_per_hour,
+        "undebounced_flips_per_hour": undebounced_flips_per_hour,
+        "debounced_events_per_hour": debounced_events_per_hour,
         "post_anchor_fa_per_hour": post_anchor_fa_per_hour,
         "miss_rate": miss_rate,
         "p50_latency_sec": p50_lat,
@@ -528,4 +598,7 @@ def compute_event_switch_metrics(
         "sw_2_5s_4way": float(np.mean(np.concatenate(hits_by_win["2_5s"]))) if hits_by_win["2_5s"] else 0.0,
         "sw_5_0s_4way": float(np.mean(np.concatenate(hits_by_win["5_0s"]))) if hits_by_win["5_0s"] else 0.0,
         "sw_10_0s_4way": float(np.mean(np.concatenate(hits_by_win["10_0s"]))) if hits_by_win["10_0s"] else 0.0,
+        "sw_2_5s_per_trans_mean": float(np.mean(per_trans_by_win["2_5s"])) if per_trans_by_win["2_5s"] else 0.0,
+        "sw_5_0s_per_trans_mean": float(np.mean(per_trans_by_win["5_0s"])) if per_trans_by_win["5_0s"] else 0.0,
+        "sw_10_0s_per_trans_mean": float(np.mean(per_trans_by_win["10_0s"])) if per_trans_by_win["10_0s"] else 0.0,
     }

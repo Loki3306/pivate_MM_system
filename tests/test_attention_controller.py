@@ -25,12 +25,14 @@ from src.deployment.attention_controller import (
     compute_bounded_gain_update,
     compute_event_switch_metrics,
     compute_normalized_entropy,
+    simulate_gain_trajectory,
 )
 from src.models.v3_unified_multimodal import V3_HOP_FEATURE_DIM, V3RichLatentUnifiedNet
 
 s99 = importlib.import_module("scripts.99_v3_unified_multimodal_train")
 s101 = importlib.import_module("scripts.101_v3_controller_eval")
 s102 = importlib.import_module("scripts.102_controller_pareto_eval")
+s103 = importlib.import_module("scripts.103_exp04c_controlled_ablation")
 t100 = importlib.import_module("tests.test_v3_cheatproof_audit")
 
 
@@ -279,5 +281,65 @@ def test_quiet_anchor_presets_and_pareto_sweep(tmp_path: Path) -> None:
     for k in ("v3_argmax", "preset_low_fa", "val_low_fa_ctrl", "val_balanced_ctrl", "val_low_fa_hmm", "val_balanced_hmm"):
         assert k in res["strategies"]
         assert "post_anchor_fa_per_hour" in res["strategies"][k]
+    assert res["zero_all_check"]["max_spread"] < 1e-6
+    assert res["zero_all_check"]["ctrl_mm_fa_hr"] == 0.0
+
+
+def test_exp04c_metric_fixes_and_controlled_ablation(tmp_path: Path) -> None:
+    # (1) 1-hop match at the very last hop must be a MISS (strict >=2 consecutive hops)
+    st_osc = np.array([[0, 1, 0, 1, 0, 1, 0, 0, 1, 1]], dtype=np.int64)
+    st_y = np.array([0], dtype=np.int64)
+    sw_last_only = np.array([[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], dtype=np.int64)
+    sw_y = np.array([1], dtype=np.int64)
+    h_sw = np.array([5], dtype=np.int64)
+    m = compute_event_switch_metrics(st_osc, st_y, sw_last_only, sw_y, h_sw, hop_sec=0.5)
+    assert m["miss_rate"] == pytest.approx(1.0, abs=1e-6)
+    assert np.isnan(m["p50_latency_sec"])
+    # Oscillation [0,1,0,1,0,1] creates 6 undebounced flips total, plus trailing [0,0,1,1] = 1 debounced event
+    assert m["undebounced_flips_per_hour"] > m["debounced_events_per_hour"]
+    assert m["debounced_events_per_hour"] == pytest.approx(720.0, abs=1e-6)  # 1 event in 5 sec = 720/hr
+
+    # (2) Identical gain simulator across constant vs alternating predictions
+    g_const = simulate_gain_trajectory(np.zeros((2, 20), dtype=np.int64), k_cand=4)
+    g_alt = simulate_gain_trajectory(np.tile(np.array([[0, 1]], dtype=np.int64), (2, 10)), k_cand=4)
+    assert g_alt["mean_max_channel_gain_step_db_per_hop"] > g_const["mean_max_channel_gain_step_db_per_hop"]
+
+    # (3) End-to-end EXP-04c controlled ablation
+    win_feats, y_all, subjects, trial_ids = t100._make_synthetic_win_feats(
+        n_trials=8, windows_per_trial=5, hops_per_win=20, n_cand=4
+    )
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    torch.save(V3RichLatentUnifiedNet().state_dict(), ckpt_dir / "v3_unified_s42_fold0.pt")
+    (ckpt_dir / "v3_calibration.json").write_text(json.dumps({"folds": {"0": {"mean_T": 1.25}}}), encoding="utf-8")
+
+    idx = np.arange(len(y_all), dtype=np.int64)
+    res = s103.evaluate_exp04c_regime(
+        regime_name="loto",
+        splits=[(0, "fold0", idx, idx, idx)],
+        win_feats=win_feats,
+        y_all=y_all,
+        subjects=subjects,
+        trial_ids=trial_ids,
+        ckpt_dir=ckpt_dir,
+        seeds=[42],
+        device=torch.device("cpu"),
+    )
+    expected_rules = [
+        "v3_argmax",
+        "shared_argmax",
+        "shared_hysteresis",
+        "shared_sticky_hmm",
+        "shared_transition_hmm",
+        "shared_ctrl_4state",
+    ]
+    assert list(res["strategies"].keys()) == expected_rules
+    for rname in expected_rules:
+        st_m = res["strategies"][rname]
+        assert "debounced_events_per_hour" in st_m
+        assert "mean_max_channel_gain_step_db_per_hop" in st_m
+        assert "steady_30s_ci95_lo" in st_m
+        assert "sw_2_5s_per_trans_mean" in st_m
     assert res["zero_all_check"]["max_spread"] < 1e-6
     assert res["zero_all_check"]["ctrl_mm_fa_hr"] == 0.0

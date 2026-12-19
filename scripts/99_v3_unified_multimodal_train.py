@@ -113,15 +113,10 @@ def make_randomized_spliced_trajectories_v3(
     az_rad: torch.Tensor,
     turn_dur_sec: torch.Tensor | float = 1.5,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build 60-hop spliced switch trajectories `(B, 60, K, 26)` with smooth cosine turns."""
-    bsz, t_hops, n_cand, _ = x_a.shape
+    """Build 60-hop real spliced switch trajectories `(B, 60, K, 26)` (no synthetic turn injection)."""
+    bsz, t_hops, _, _ = x_a.shape
     device = x_a.device
     dtype = x_a.dtype
-
-    if isinstance(turn_dur_sec, torch.Tensor):
-        td = turn_dur_sec.to(device=device, dtype=dtype).reshape(bsz, 1).clamp(min=0.1)
-    else:
-        td = torch.full((bsz, 1), max(0.1, float(turn_dur_sec)), device=device, dtype=dtype)
 
     h_grid = torch.arange(t_hops, device=device).unsqueeze(0).expand(bsz, t_hops)
     sw_mask = h_grid >= h_switch.unsqueeze(1)
@@ -142,34 +137,7 @@ def make_randomized_spliced_trajectories_v3(
     x_traj[:, :, :, 3] = ea_margin
     x_traj[:, :, :, 4] = ea_std
 
-    # Smooth cosine turn kinematics in [t_switch, t_switch + turn_dur_sec]
-    in_turn = sw_mask & (dt <= td)
-    u = (dt / td).clamp(0.0, 1.0)
-    az_start = az_rad[y_a].unsqueeze(1)
-    az_end = az_rad[y_b].unsqueeze(1)
-    delta_az = az_end - az_start
-    theta = az_start + delta_az * 0.5 * (1.0 - torch.cos(math.pi * u))
-    dtheta_dt = delta_az * (math.pi / (2.0 * td)) * torch.sin(math.pi * u)
-
-    az_cand = az_rad.view(1, 1, n_cand)
-    turn_gaze_cos = torch.cos(theta.unsqueeze(-1) - az_cand).to(dtype)
-    turn_cross_sin = torch.abs(torch.sin(theta.unsqueeze(-1) - az_cand)).to(dtype)
-    turn_imu_rate = (dtheta_dt.unsqueeze(-1) * torch.sin(az_cand - theta.unsqueeze(-1))).to(dtype)
-    turn_imu_abs = torch.abs(turn_imu_rate)
-
-    in_turn_exp = in_turn.unsqueeze(-1)
-    x_traj[:, :, :, 24] = torch.where(in_turn_exp, turn_gaze_cos, x_traj[:, :, :, 24])
-    x_traj[:, :, :, 25] = torch.where(in_turn_exp, turn_imu_rate, x_traj[:, :, :, 25])
-    x_traj[:, :, :, 6] = torch.where(in_turn_exp, turn_gaze_cos, x_traj[:, :, :, 6])
-    x_traj[:, :, :, 7] = torch.where(in_turn_exp, turn_cross_sin, x_traj[:, :, :, 7])
-    x_traj[:, :, :, 11] = torch.where(in_turn_exp, turn_imu_rate, x_traj[:, :, :, 11])
-    x_traj[:, :, :, 12] = torch.where(in_turn_exp, turn_imu_abs, x_traj[:, :, :, 12])
-    x_traj[:, :, :, 19] = torch.where(in_turn_exp, turn_imu_rate, x_traj[:, :, :, 19])
-    x_traj[:, :, :, 20] = torch.where(in_turn_exp, turn_imu_abs, x_traj[:, :, :, 20])
-    x_traj[:, :, :, 16] = torch.where(in_turn_exp, torch.ones_like(x_traj[:, :, :, 16]), x_traj[:, :, :, 16])
-    x_traj[:, :, :, 18] = torch.where(in_turn_exp, torch.ones_like(x_traj[:, :, :, 18]), x_traj[:, :, :, 18])
-
-    # Update causal 2.0s gaze cosine mean (idx 5) from s_gaze_cue (idx 24) and gaze_conf (idx 16)
+    # Update causal 2.0s gaze cosine mean (idx 5) from real spliced s_gaze_cue (idx 24) and gaze_conf (idx 16)
     x_traj[:, :, :, 5] = s94._causal_2s_gaze_torch(x_traj[:, :, :, 24], x_traj[:, :, :, 16])
 
     y_hops = torch.where(sw_mask, y_b.unsqueeze(1).expand(bsz, t_hops), y_a.unsqueeze(1).expand(bsz, t_hops))

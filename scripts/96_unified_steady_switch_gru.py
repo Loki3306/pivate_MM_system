@@ -108,25 +108,6 @@ def make_randomized_spliced_trajectories(
         blended = (1.0 - f_w) * x_a[:, :, :, ch_idx] + f_w * x_b[:, :, :, ch_idx]
         x_traj[:, :, :, ch_idx] = torch.where(sw_mask.unsqueeze(-1), blended, x_a[:, :, :, ch_idx])
 
-    # Smooth cosine turn kinematics in [t_switch, t_switch + turn_dur_sec]
-    in_turn = sw_mask & (dt <= td)
-    u = (dt / td).clamp(0.0, 1.0)
-    az_start = az_rad[y_a].unsqueeze(1)
-    az_end = az_rad[y_b].unsqueeze(1)
-    delta_az = az_end - az_start
-    theta = az_start + delta_az * 0.5 * (1.0 - torch.cos(math.pi * u))
-    dtheta_dt = delta_az * (math.pi / (2.0 * td)) * torch.sin(math.pi * u)
-
-    az_cand = az_rad.view(1, 1, n_cand)
-    turn_gaze_cos = torch.cos(theta.unsqueeze(-1) - az_cand).to(dtype)
-    turn_imu_rate = (dtheta_dt.unsqueeze(-1) * torch.sin(az_cand - theta.unsqueeze(-1))).to(dtype)
-
-    in_turn_exp = in_turn.unsqueeze(-1)
-    x_traj[:, :, :, 3] = torch.where(in_turn_exp, turn_gaze_cos, x_traj[:, :, :, 3])
-    x_traj[:, :, :, 5] = torch.where(in_turn_exp, turn_imu_rate, x_traj[:, :, :, 5])
-    x_traj[:, :, :, 6] = torch.where(in_turn_exp, torch.ones_like(x_traj[:, :, :, 6]), x_traj[:, :, :, 6])
-    x_traj[:, :, :, 8] = torch.where(in_turn_exp, torch.ones_like(x_traj[:, :, :, 8]), x_traj[:, :, :, 8])
-
     x_traj[:, :, :, 4] = s94._causal_2s_gaze_torch(x_traj[:, :, :, 3], x_traj[:, :, :, 6])
 
     y_hops = torch.where(sw_mask, y_b.unsqueeze(1).expand(bsz, t_hops), y_a.unsqueeze(1).expand(bsz, t_hops))

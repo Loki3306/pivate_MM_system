@@ -39,6 +39,7 @@ def test_controller_uncertainty_hold_and_sustained_switch() -> None:
         margin_threshold=0.05,
         min_confirm_hops=2,
         dwell_hops=2,
+        warmup_hops=1,
         max_uncertainty=0.8,
     )
     ctrl = CausalAttentionController(cfg)

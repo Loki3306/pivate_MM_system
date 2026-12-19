@@ -45,6 +45,8 @@ class AttentionControllerConfig:
     min_confirm_hops: int = 2
     max_evidence_gap: int = 2
     dwell_hops: int = 4
+    warmup_hops: int = 4
+    slow_override_margin: float = 0.10
     max_uncertainty: float = 0.85
 
 
@@ -62,6 +64,7 @@ class CausalAttentionController:
         self.confirm_hops = 0
         self.evidence_gap = 0
         self.hops_since_switch = 0
+        self.hop_count = 0
 
     def update(
         self,
@@ -91,6 +94,7 @@ class CausalAttentionController:
             self.current_candidate = int(np.argmax(p))
             self.mode = ControllerMode.UNCERTAIN if unc > self.cfg.max_uncertainty else ControllerMode.STEADY
             self.hops_since_switch = self.cfg.dwell_hops
+            self.hop_count = 1
             return {
                 "mode": self.mode.name,
                 "selected": self.current_candidate,
@@ -101,8 +105,24 @@ class CausalAttentionController:
                 "eeg_uncertainty": unc,
             }
 
+        self.hop_count += 1
         self.hops_since_switch += 1
         candidate = int(np.argmax(p))
+
+        # Warmup anchor settlement during first few hops (when initial window is noisy)
+        if self.hop_count <= self.cfg.warmup_hops and unc <= self.cfg.max_uncertainty:
+            prev = self.current_candidate
+            self.current_candidate = candidate
+            self.mode = ControllerMode.STEADY
+            return {
+                "mode": self.mode.name,
+                "selected": self.current_candidate,
+                "previous": prev if candidate != prev else None,
+                "change": candidate != prev,
+                "switch_confidence": sw_conf,
+                "gaze_confidence": _g_conf,
+                "eeg_uncertainty": unc,
+            }
 
         # Safety condition: hold previous candidate under high uncertainty
         if unc > self.cfg.max_uncertainty:
@@ -137,7 +157,8 @@ class CausalAttentionController:
 
         self.evidence_gap = 0
         margin = float(p[candidate] - p[self.current_candidate])
-        fast_support = (sw_conf >= self.cfg.enter_threshold) and (margin >= self.cfg.margin_threshold)
+        slow_override = margin >= self.cfg.slow_override_margin
+        fast_support = ((sw_conf >= self.cfg.enter_threshold) and (margin >= self.cfg.margin_threshold)) or slow_override
         if not fast_support:
             self.mode = ControllerMode.STEADY
             self.proposed_candidate = None
@@ -158,7 +179,8 @@ class CausalAttentionController:
         self.confirm_hops += 1
         self.mode = ControllerMode.SUSPECTED
 
-        if (sw_conf >= self.cfg.confirm_threshold) and (self.confirm_hops >= self.cfg.min_confirm_hops):
+        req_hops = self.cfg.min_confirm_hops if (sw_conf >= self.cfg.confirm_threshold) else max(self.cfg.min_confirm_hops + 1, 3)
+        if ((sw_conf >= self.cfg.confirm_threshold) or slow_override) and (self.confirm_hops >= req_hops):
             old_candidate = self.current_candidate
             self.current_candidate = int(self.proposed_candidate)
             self.mode = ControllerMode.CONFIRMED

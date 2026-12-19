@@ -523,12 +523,14 @@ def _run_regime(
     use_cm_teacher = cm_ckpt_dir is not None and Path(cm_ckpt_dir).exists() and regime_name == "loto"
 
     fold_data = []
+    n_cm_loaded_total = 0
     for fold_id, _fname, tr_idx, va_idx, te_idx in splits:
         x_tr, y_tr, _, _ = build_trial_trajectories_v3(win_feats, y_all, subjects, trial_ids, tr_idx)
         x_va, y_va, _, _ = build_trial_trajectories_v3(win_feats, y_all, subjects, trial_ids, va_idx)
         x_te, y_te, s_te, t_te = build_trial_trajectories_v3(win_feats, y_all, subjects, trial_ids, te_idx)
 
         cm_models = s96.load_frozen_cm_teacher(cm_ckpt_dir, fold_id, cm_seeds, teacher_dev) if use_cm_teacher else []
+        n_cm_loaded_total += len(cm_models)
         z_v2_tr = s96.compute_teacher_trial_logits(
             cm_models=cm_models,
             ea_np=ea_np,
@@ -545,6 +547,11 @@ def _run_regime(
             device=teacher_dev,
         )
         fold_data.append((fold_id, x_tr, y_tr, z_v2_tr, x_va, y_va, x_te, y_te, s_te, t_te))
+
+    if use_cm_teacher:
+        s80._log(f"[{regime_name.upper()}] V2 CrossModal teacher: {n_cm_loaded_total} checkpoints loaded from {cm_ckpt_dir}")
+        if n_cm_loaded_total == 0:
+            s80._log(f"[{regime_name.upper()}] WARNING: 0 V2 teacher checkpoints found in {cm_ckpt_dir}; using ea_640 fallback!")
 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     jobs = [(si, fi) for si in range(len(seeds)) for fi in range(len(fold_data))]
@@ -654,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--imu-npz", type=Path, required=True)
     p.add_argument("--gaze-npz", type=Path, required=True)
-    p.add_argument("--cm-ckpt-dir", type=Path, default=None, help="Optional frozen V2 CrossModalDynamicAADNet ckpt dir")
+    p.add_argument("--cm-ckpt-dir", type=str, default="", help="Optional frozen V2 CrossModalDynamicAADNet ckpt dir")
     p.add_argument("--cm-seeds", type=str, default="42,100,2026")
     p.add_argument("--regime", type=str, choices=["loto", "loso", "both"], default="loto")
     p.add_argument("--loso-group-size", type=int, default=4)
@@ -717,7 +724,8 @@ def main(argv: list[str] | None = None) -> int:
         validate_linear_acc=False,
     )
 
-    use_cm_teacher = args.cm_ckpt_dir is not None and Path(args.cm_ckpt_dir).exists() and args.regime in ("loto", "both")
+    cm_ckpt_dir = Path(args.cm_ckpt_dir) if str(args.cm_ckpt_dir).strip() else None
+    use_cm_teacher = cm_ckpt_dir is not None and cm_ckpt_dir.exists() and args.regime in ("loto", "both")
     if use_cm_teacher:
         s80._log("Computing 10s Gaze + 8-ch IMU-rel features for frozen V2 teacher...")
         rel_640, rseq_640, imuseq_640 = s91._compute_all_horizon_features(seq_c, imu_s, imu_f, has_imu, 640)
@@ -762,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
             trial_ids=trial_ids,
             seeds=seeds,
             cm_seeds=cm_seeds,
-            cm_ckpt_dir=args.cm_ckpt_dir,
+            cm_ckpt_dir=cm_ckpt_dir,
             ckpt_dir=sub_ckpt_dir,
             devices=devices,
             slots=slots,

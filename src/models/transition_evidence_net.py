@@ -261,20 +261,78 @@ class PrefixCausalMultiScaleEEGNet(nn.Module):
         n_hops = n_t // int(hop_samples)
         eval_hops = list(range(n_hops)) if hops_to_eval is None else [int(h) for h in hops_to_eval]
         n_h = len(horizons_64hz)
-        out = eeg_btc.new_zeros((bsz, len(eval_hops), k_cand, n_h))
+        if not eval_hops or n_h == 0:
+            return eeg_btc.new_zeros((bsz, len(eval_hops), k_cand, n_h))
 
-        for out_i, h_idx in enumerate(eval_hops):
+        # Vectorized prefix-sum segmented Pearson coupling across all (eval_hops x horizons x segments)
+        n_seg = int(self.branches[self.BRANCH_NAMES[0]].head.n_segments)  # type: ignore[union-attr]
+        starts_l = []
+        ends_l = []
+        win_valid_l = []
+        for h_idx in eval_hops:
             t_end = (h_idx + 1) * int(hop_samples)
-            for w_i, win_len in enumerate(horizons_64hz):
+            h_st, h_en, h_val = [], [], []
+            for win_len in horizons_64hz:
                 s0 = max(0, t_end - int(win_len))
-                if t_end - s0 < 10:
-                    continue
-                br_g: _CausalEEGExpertBranch = self.branches["gammatone"]  # type: ignore[assignment]
-                br_o: _CausalEEGExpertBranch = self.branches["onset_flux"]  # type: ignore[assignment]
-                sg = br_g.score_window(b_encs["gammatone"][:, s0:t_end], a_encs["gammatone"][:, :, s0:t_end, :])
-                so = br_o.score_window(b_encs["onset_flux"][:, s0:t_end], a_encs["onset_flux"][:, :, s0:t_end, :])
-                out[:, out_i, :, w_i] = self.gammatone_weight * sg + self.onset_weight * so
-        return out
+                w_eff = t_end - s0
+                if w_eff < 10:
+                    h_st.append([0] * n_seg)
+                    h_en.append([0] * n_seg)
+                    h_val.append(False)
+                else:
+                    q, rem = divmod(w_eff, n_seg)
+                    seg_st, seg_en = [], []
+                    for j in range(n_seg):
+                        lj = q + (1 if j < rem else 0)
+                        st_j = s0 + j * q + min(j, rem)
+                        seg_st.append(st_j)
+                        seg_en.append(st_j + lj)
+                    h_st.append(seg_st)
+                    h_en.append(seg_en)
+                    h_val.append(True)
+            starts_l.append(h_st)
+            ends_l.append(h_en)
+            win_valid_l.append(h_val)
+
+        starts_t = torch.tensor(starts_l, device=eeg_btc.device, dtype=torch.long)  # (T_sel, H, S)
+        ends_t = torch.tensor(ends_l, device=eeg_btc.device, dtype=torch.long)      # (T_sel, H, S)
+        win_valid_t = torch.tensor(win_valid_l, device=eeg_btc.device, dtype=torch.bool)  # (T_sel, H)
+        seg_len = (ends_t - starts_t).clamp_min(1).to(torch.float64).view(1, 1, len(eval_hops), n_h, n_seg, 1)
+
+        def _score_branch_vec(br: _CausalEEGExpertBranch, b_enc: torch.Tensor, a_enc: torch.Tensor) -> torch.Tensor:
+            with torch.amp.autocast("cuda", enabled=False):
+                bf = b_enc.to(torch.float64)
+                af = a_enc.to(torch.float64)
+                pb = F.pad(bf.cumsum(dim=1), (0, 0, 1, 0))
+                pb2 = F.pad((bf * bf).cumsum(dim=1), (0, 0, 1, 0))
+                pa = F.pad(af.cumsum(dim=2), (0, 0, 1, 0))
+                pa2 = F.pad((af * af).cumsum(dim=2), (0, 0, 1, 0))
+                pba = F.pad((bf.unsqueeze(1) * af).cumsum(dim=2), (0, 0, 1, 0))
+
+                sb = (pb[:, ends_t] - pb[:, starts_t]).unsqueeze(1)      # (B, 1, T_sel, H, S, D)
+                sb2 = (pb2[:, ends_t] - pb2[:, starts_t]).unsqueeze(1)
+                sa = pa[:, :, ends_t] - pa[:, :, starts_t]              # (B, K, T_sel, H, S, D)
+                sa2 = pa2[:, :, ends_t] - pa2[:, :, starts_t]
+                sba = pba[:, :, ends_t] - pba[:, :, starts_t]
+
+                nb = (sb2 - (sb * sb) / seg_len).clamp_min(0.0).sqrt()
+                na = (sa2 - (sa * sa) / seg_len).clamp_min(0.0).sqrt()
+                cov = sba - (sb * sa) / seg_len
+                valid = (nb > br.head.norm_tol) & (na > br.head.norm_tol) & win_valid_t.view(1, 1, len(eval_hops), n_h, 1, 1)
+                corr = torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
+
+            d_c = corr.shape[-1]
+            corr_flat = corr.permute(0, 2, 3, 1, 4, 5).reshape(bsz, len(eval_hops), n_h, k_cand, n_seg * d_c)
+            corr_flat = corr_flat.to(dtype=br.head.seg_w.weight.dtype)
+            sr = br.head.seg_w(corr_flat).squeeze(-1) * br.head.log_tau.exp()
+            sr = sr - sr.mean(dim=-1, keepdim=True)
+            return sr.permute(0, 1, 3, 2).contiguous()
+
+        br_g: _CausalEEGExpertBranch = self.branches["gammatone"]  # type: ignore[assignment]
+        br_o: _CausalEEGExpertBranch = self.branches["onset_flux"]  # type: ignore[assignment]
+        sg = _score_branch_vec(br_g, b_encs["gammatone"], a_encs["gammatone"])
+        so = _score_branch_vec(br_o, b_encs["onset_flux"], a_encs["onset_flux"])
+        return self.gammatone_weight * sg + self.onset_weight * so
 
 
 def _softmax_np(x: np.ndarray) -> np.ndarray:

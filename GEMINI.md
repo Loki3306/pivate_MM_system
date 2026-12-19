@@ -16,4 +16,7 @@
 
 ## 4. Code-to-Documentation & Kaggle Sync
 - **Single source of truth**: Whenever channel tuples (e.g., `CAUSAL_GAZE_CHANNELS`), coverage counts, or split invariants change in code, immediately update variable names, docstrings, validation assertions, and Kaggle guide cells in the same commit.
-- **Kaggle resilience & speed**: Always guard `UserSecretsClient().get_secret("HF_TOKEN")` with a `getpass` fallback for HTTP 429s, prefetch HF assets in parallel, cache preprocessed `.npz` datasets, and vectorize heavy linear/neural workloads on GPU.
+- **Kaggle resilience & speed (HARD RULE — ALWAYS MAXIMIZE SPEED)**:
+  - **Multi-GPU + CUDA streams**: Never hardcode `cuda:0` or run folds/seeds sequentially when multiple GPUs exist. Always enumerate `torch.cuda.device_count()` and dispatch independent fold/seed jobs across all available GPUs (`cuda:0`, `cuda:1`, ...) with multiple CUDA streams per GPU (e.g., `s88._run_jobs_dynamic`).
+  - **Zero Python inner loops over hops/windows/segments on GPU**: Never dispatch thousands of tiny per-hop/per-segment CUDA kernels in Python loops (`for hop in ...: for win in ...:`). Vectorize temporal windowing/scoring via prefix sums (`cumsum`), `unfold`, or batched tensor ops with `torch.amp.autocast("cuda")` and keep tensors resident on GPU without unnecessary CPU↔GPU round-trips.
+  - **Resilience & caching**: Always guard `UserSecretsClient().get_secret("HF_TOKEN")` with a `getpass` fallback for HTTP 429s, prefetch HF assets in parallel, and cache preprocessed `.npz` datasets.

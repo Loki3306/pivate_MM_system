@@ -27,6 +27,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
+import contextlib
 import importlib
 import json
 from pathlib import Path
@@ -70,6 +71,7 @@ from src.models.v3_unified_multimodal import (
 from src.preprocessing.candidate_relative_geometry import extract_headset_gaze_unit_vectors
 
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
+s88 = importlib.import_module("scripts.88_multilag_onset_aad")
 s96 = importlib.import_module("scripts.96_unified_steady_switch_gru")
 s99 = importlib.import_module("scripts.99_v3_unified_multimodal_train")
 s100 = importlib.import_module("scripts.100_v3_cheatproof_ablation_audit")
@@ -299,228 +301,273 @@ def run_exp05_regime(
     trial_ids: np.ndarray,
     ckpt_dir: Path,
     seeds: list[int],
-    device: torch.device,
+    device: torch.device | None = None,
+    devices: list[str] | None = None,
+    streams_per_gpu: int = 2,
     eeg_epochs: int = 8,
     ten_epochs: int = 20,
 ) -> dict[str, Any]:
-    """Run EXP-05A, EXP-05B, EXP-05C, and EXP-05D for one CV regime."""
+    """Run EXP-05A, EXP-05B, EXP-05C, and EXP-05D for one CV regime across all available GPUs."""
     cal_path = ckpt_dir / "v3_calibration.json"
     cal_data = json.loads(cal_path.read_text(encoding="utf-8")).get("folds", {}) if cal_path.exists() else {}
 
-    # Accumulators
-    exp5a_sigs: dict[str, list[np.ndarray]] = {k: [] for k in ("eeg_0.5s", "eeg_1.0s", "eeg_2.0s", "eeg_5.0s", "eeg_10.0s", "world_gaze", "frozen_v3")}
-    exp5a_st_sigs: dict[str, list[np.ndarray]] = {k: [] for k in exp5a_sigs}
-    exp5b_arms = ("eeg_only", "gaze_only", "gaze_stationary_head", "imu_only", "eeg_plus_gaze", "eeg_plus_imu", "all_modalities")
-    exp5b_scores: dict[str, dict[str, list[np.ndarray]]] = {a: {"yh": [], "ph": [], "yd": [], "pd": [], "stat": []} for a in exp5b_arms}
+    if devices is None:
+        if device is not None:
+            devices = [str(device)]
+        elif torch.cuda.is_available():
+            devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+        else:
+            devices = ["cpu"]
+    slots: list[tuple[str, Any]] = []
+    for d_str in devices:
+        if d_str.startswith("cuda"):
+            for _ in range(max(1, int(streams_per_gpu))):
+                slots.append((d_str, torch.cuda.Stream(device=torch.device(d_str))))
+        else:
+            slots.append((d_str, None))
 
+    exp5a_keys = ("eeg_0.5s", "eeg_1.0s", "eeg_2.0s", "eeg_5.0s", "eeg_10.0s", "world_gaze", "frozen_v3")
+    exp5b_arms = ("eeg_only", "gaze_only", "gaze_stationary_head", "imu_only", "eeg_plus_gaze", "eeg_plus_imu", "all_modalities")
     ctrl_names = ("v3_argmax", "shared_sticky_hmm", "transition_hmm", "ten_dest_hmm_5state")
+
+    fold_results: list[dict[str, Any] | None] = [None] * len(splits)
+
+    def _fold_job(fi: int, dev_str: str, stream_obj: Any) -> None:
+        fold_id, _fname, tr_idx, va_idx, te_idx = splits[fi]
+        dev = torch.device(dev_str)
+        t_fold0 = time.perf_counter()
+        stream_ctx = torch.cuda.stream(stream_obj) if (dev.type == "cuda" and stream_obj is not None) else contextlib.nullcontext()
+        with stream_ctx:
+            # Continuous 30s (1920-sample) streams
+            eeg_tr, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, tr_idx)
+            aud_tr_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, tr_idx)
+            aud_tr = np.ascontiguousarray(np.transpose(aud_tr_tkm, (0, 2, 3, 1)))
+            eeg_va, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, va_idx)
+            aud_va_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, va_idx)
+            aud_va = np.ascontiguousarray(np.transpose(aud_va_tkm, (0, 2, 3, 1)))
+            eeg_te, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, te_idx)
+            aud_te_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, te_idx)
+            aud_te = np.ascontiguousarray(np.transpose(aud_te_tkm, (0, 2, 3, 1)))
+
+            gu_tr, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, tr_idx)
+            gv_tr, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, tr_idx)
+            ry_tr, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, tr_idx)
+            ig_tr, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, tr_idx)
+            iv_tr, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, tr_idx)
+
+            gu_va, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, va_idx)
+            gv_va, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, va_idx)
+            ry_va, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, va_idx)
+            ig_va, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, va_idx)
+            iv_va, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, va_idx)
+
+            gu_te, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, te_idx)
+            gv_te, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, te_idx)
+            ry_te, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, te_idx)
+            ig_te, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, te_idx)
+            iv_te, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, te_idx)
+
+            x_tr_v3, y_tr, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, tr_idx)
+            x_va_v3, y_va, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, va_idx)
+            x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
+
+            # Load frozen calibrated V3
+            v3_models: list[V3RichLatentUnifiedNet] = []
+            for sv in seeds:
+                cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
+                m = V3RichLatentUnifiedNet().to(dev)
+                m.load_state_dict(torch.load(str(cp), map_location=dev, weights_only=True))
+                m.eval()
+                v3_models.append(m)
+            temp_t = float(cal_data.get(str(fold_id), {}).get("mean_T", 1.0))
+
+            def _infer_v3(x_arr: np.ndarray) -> np.ndarray:
+                chunks = []
+                with torch.no_grad():
+                    for b0 in range(0, len(x_arr), 256):
+                        xt = torch.from_numpy(x_arr[b0 : b0 + 256]).to(device=dev, dtype=torch.float32)
+                        chunks.append(np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0))
+                return np.concatenate(chunks, axis=0)
+
+            # Train prefix-causal multi-scale EEG model on 640-sample windows (~600 steps, 3x faster)
+            bs_eeg = 128 if dev.type == "cuda" else 8
+            aud_tr_w = np.ascontiguousarray(np.transpose(aud_win[tr_idx], (0, 2, 3, 1)))
+            aud_va_w = np.ascontiguousarray(np.transpose(aud_win[va_idx], (0, 2, 3, 1)))
+            ms_eeg = _train_multiscale_eeg_fold(
+                eeg_win[tr_idx], aud_tr_w, y_all[tr_idx],
+                eeg_win[va_idx], aud_va_w, y_all[va_idx],
+                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+            )
+
+            # Raw 64 Hz splices (zero synthetic turns)
+            def _splice_bundle(x_v3_a: np.ndarray, y_a: np.ndarray, e_a: np.ndarray, a_a: np.ndarray, gu_a: np.ndarray, gv_a: np.ndarray, ry_a: np.ndarray, ig_a: np.ndarray, iv_a: np.ndarray, seed_s: int):
+                yt_t = torch.from_numpy(y_a)
+                part = s96._make_partner(yt_t).numpy()
+                g = torch.Generator().manual_seed(int(seed_s))
+                h_sw_t, _ = s96.sample_switch_params(len(y_a), device=torch.device("cpu"), generator=g)
+                h_sw = h_sw_t.numpy().astype(np.int64)
+                x_v3_sw, _ = s100.make_raw_spliced_trajectories_no_synth(
+                    torch.from_numpy(x_v3_a[part]), yt_t[part], torch.from_numpy(x_v3_a), yt_t, h_sw_t
+                )
+                return (
+                    x_v3_sw.numpy().astype(np.float32),
+                    make_raw_64hz_spliced_trials(e_a[part], e_a, h_sw),
+                    make_raw_64hz_spliced_trials(a_a[part], a_a, h_sw, time_axis=3),
+                    make_raw_64hz_spliced_trials(gu_a[part], gu_a, h_sw),
+                    make_raw_64hz_spliced_trials(gv_a[part], gv_a, h_sw),
+                    make_raw_64hz_spliced_trials(ry_a[part], ry_a, h_sw),
+                    make_raw_64hz_spliced_trials(ig_a[part], ig_a, h_sw),
+                    make_raw_64hz_spliced_trials(iv_a[part], iv_a, h_sw),
+                    h_sw,
+                )
+
+            xv3_tr_sw, eeg_tr_sw, aud_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw, h_tr_sw = _splice_bundle(
+                x_tr_v3, y_tr, eeg_tr, aud_tr, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr, 1000 + fold_id
+            )
+            xv3_va_sw, eeg_va_sw, aud_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw, h_va_sw = _splice_bundle(
+                x_va_v3, y_va, eeg_va, aud_va, gu_va, gv_va, ry_va, ig_va, iv_va, 2000 + fold_id
+            )
+            xv3_te_sw, eeg_te_sw, aud_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw, h_te_sw = _splice_bundle(
+                x_te_v3, y_te, eeg_te, aud_te, gu_te, gv_te, ry_te, ig_te, iv_te, 20260 + seeds[0] % 97
+            )
+
+            # Infer V3 & Multi-Scale EEG on steady + spliced
+            p_tr_st, p_tr_sw = s101.softmax_np(_infer_v3(x_tr_v3), temp_t), s101.softmax_np(_infer_v3(xv3_tr_sw), temp_t)
+            p_va_st, p_va_sw = s101.softmax_np(_infer_v3(x_va_v3), temp_t), s101.softmax_np(_infer_v3(xv3_va_sw), temp_t)
+            p_te_st, p_te_sw = s101.softmax_np(_infer_v3(x_te_v3), temp_t), s101.softmax_np(_infer_v3(xv3_te_sw), temp_t)
+
+            ms_tr_st, ms_tr_sw = _infer_multiscale_eeg(ms_eeg, eeg_tr, aud_tr, dev), _infer_multiscale_eeg(ms_eeg, eeg_tr_sw, aud_tr_sw, dev)
+            ms_va_st, ms_va_sw = _infer_multiscale_eeg(ms_eeg, eeg_va, aud_va, dev), _infer_multiscale_eeg(ms_eeg, eeg_va_sw, aud_va_sw, dev)
+            ms_te_st, ms_te_sw = _infer_multiscale_eeg(ms_eeg, eeg_te, aud_te, dev), _infer_multiscale_eeg(ms_eeg, eeg_te_sw, aud_te_sw, dev)
+
+            ten_tr_st = build_ten_features(p_tr_st, ms_tr_st, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr)
+            ten_tr_sw = build_ten_features(p_tr_sw, ms_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw)
+            ten_va_st = build_ten_features(p_va_st, ms_va_st, gu_va, gv_va, ry_va, ig_va, iv_va)
+            ten_va_sw = build_ten_features(p_va_sw, ms_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw)
+            ten_te_st = build_ten_features(p_te_st, ms_te_st, gu_te, gv_te, ry_te, ig_te, iv_te)
+            ten_te_sw = build_ten_features(p_te_sw, ms_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw)
+
+            f_5a_sw, f_5a_st = {}, {}
+            for idx_h, key_h in enumerate(("eeg_0.5s", "eeg_1.0s", "eeg_2.0s", "eeg_5.0s", "eeg_10.0s")):
+                f_5a_sw[key_h] = ms_te_sw[:, :, :, idx_h]
+                f_5a_st[key_h] = ms_te_st[:, :, :, idx_h]
+            f_5a_sw["world_gaze"] = ten_te_sw[:, :, :, 12]
+            f_5a_st["world_gaze"] = ten_te_st[:, :, :, 12]
+            f_5a_sw["frozen_v3"] = p_te_sw
+            f_5a_st["frozen_v3"] = p_te_st
+
+            # Targets for TEN: destination speaker at every hop + transition window [h_sw, h_sw+6)
+            def _ten_targets(y_pre_a: np.ndarray, h_arr: np.ndarray, t_hops: int = 60) -> tuple[np.ndarray, np.ndarray]:
+                part = s96._make_partner(torch.from_numpy(y_pre_a)).numpy()
+                yd = np.zeros((len(y_pre_a), t_hops), dtype=np.int64)
+                yh = np.zeros((len(y_pre_a), t_hops), dtype=np.float32)
+                for i in range(len(y_pre_a)):
+                    h0 = int(h_arr[i])
+                    yd[i, :h0] = int(y_pre_a[part[i]])
+                    yd[i, h0:] = int(y_pre_a[i])
+                    yh[i, h0 : min(t_hops, h0 + 6)] = 1.0
+                return yd, yh
+
+            yd_tr_sw, yh_tr_sw = _ten_targets(y_tr, h_tr_sw)
+            yd_va_sw, yh_va_sw = _ten_targets(y_va, h_va_sw)
+            yd_te_sw, yh_te_sw = _ten_targets(y_te, h_te_sw)
+
+            yd_tr_all = np.concatenate([np.broadcast_to(y_tr[:, None], (len(y_tr), 60)), yd_tr_sw], axis=0)
+            yh_tr_all = np.concatenate([np.zeros((len(y_tr), 60), dtype=np.float32), yh_tr_sw], axis=0)
+            yd_va_all = np.concatenate([np.broadcast_to(y_va[:, None], (len(y_va), 60)), yd_va_sw], axis=0)
+            yh_va_all = np.concatenate([np.zeros((len(y_va), 60), dtype=np.float32), yh_va_sw], axis=0)
+
+            f_tr_all = np.concatenate([ten_tr_st, ten_tr_sw], axis=0)
+            f_va_all = np.concatenate([ten_va_st, ten_va_sw], axis=0)
+            f_te_all = np.concatenate([ten_te_st, ten_te_sw], axis=0)
+            yd_te_all = np.concatenate([np.broadcast_to(y_te[:, None], (len(y_te), 60)), yd_te_sw], axis=0)
+            yh_te_all = np.concatenate([np.zeros((len(y_te), 60), dtype=np.float32), yh_te_sw], axis=0)
+
+            # EXP-05B/C: Train 1 modality-dropout TEN model per fold & evaluate all 7 ablation arms
+            stat_mask_te = (np.max(f_te_all[:, :, :, 14], axis=-1) < 0.0873)
+            ten_full_model = _train_ten_fold(
+                f_tr_all, yd_tr_all, yh_tr_all, f_va_all, yd_va_all, yh_va_all,
+                device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id,
+            )
+            f_5b: dict[str, dict[str, np.ndarray]] = {}
+            for arm in exp5b_arms:
+                te_m = _mask_ten_modalities(f_te_all, arm)
+                with torch.no_grad():
+                    out_te = ten_full_model(torch.from_numpy(te_m).to(device=dev, dtype=torch.float32))
+                    ph = out_te["hazard_prob"].cpu().numpy()
+                    pd = out_te["dest_probs"].cpu().numpy()
+                f_5b[arm] = {"yh": yh_te_all, "ph": ph, "yd": yd_te_all, "pd": pd, "stat": stat_mask_te}
+
+            with torch.no_grad():
+                z_out = ten_full_model(torch.zeros((2, 60, p_te_st.shape[-1], TEN_FEATURE_DIM), device=dev))
+                qd = z_out["dest_probs"].cpu().numpy()
+                f_zero_spread = float(np.max(np.abs(qd - 0.25)))
+
+                out_st_ten = ten_full_model(torch.from_numpy(ten_te_st).to(device=dev, dtype=torch.float32))
+                out_sw_ten = ten_full_model(torch.from_numpy(ten_te_sw).to(device=dev, dtype=torch.float32))
+                hz_st, q_st = out_st_ten["hazard_prob"].cpu().numpy(), out_st_ten["dest_probs"].cpu().numpy()
+                hz_sw, q_sw = out_sw_ten["hazard_prob"].cpu().numpy(), out_sw_ten["dest_probs"].cpu().numpy()
+
+            # EXP-05D Equalized Controller Comparison
+            p_shared_st = s103.compute_shared_posterior_batch(x_te_v3, p_te_st, hz_st)
+            p_shared_sw = s103.compute_shared_posterior_batch(xv3_te_sw, p_te_sw, hz_sw)
+
+            def _roll_5state(ps_arr: np.ndarray, hz_arr: np.ndarray, q_arr: np.ndarray) -> np.ndarray:
+                pr = np.zeros(ps_arr.shape[:2], dtype=np.int64)
+                for bi in range(ps_arr.shape[0]):
+                    c5 = DestinationAwareHMMController(k_cand=ps_arr.shape[-1])
+                    for ti in range(ps_arr.shape[1]):
+                        pr[bi, ti] = int(c5.update(ps_arr[bi, ti], float(hz_arr[bi, ti]), q_arr[bi, ti])["selected"])
+                return pr
+
+            f_5d = {
+                "v3_argmax": {"st_p": p_te_st.argmax(axis=-1), "sw_p": p_te_sw.argmax(axis=-1)},
+                "shared_sticky_hmm": {
+                    "st_p": s103._rollout_decision_rule("shared_sticky_hmm", p_shared_st, hz_st),
+                    "sw_p": s103._rollout_decision_rule("shared_sticky_hmm", p_shared_sw, hz_sw),
+                },
+                "transition_hmm": {
+                    "st_p": s103._rollout_decision_rule("shared_transition_hmm", p_shared_st, hz_st),
+                    "sw_p": s103._rollout_decision_rule("shared_transition_hmm", p_shared_sw, hz_sw),
+                },
+                "ten_dest_hmm_5state": {"st_p": _roll_5state(p_te_st, hz_st, q_st), "sw_p": _roll_5state(p_te_sw, hz_sw, q_sw)},
+            }
+            if dev.type == "cuda" and stream_obj is not None:
+                stream_obj.synchronize()
+
+            fold_results[fi] = {
+                "5a_sw": f_5a_sw, "5a_st": f_5a_st, "5b": f_5b, "5d": f_5d,
+                "zero_spread": f_zero_spread, "y_te": y_te, "s_te": s_te, "h_te_sw": h_te_sw,
+            }
+            s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{len(splits)} ({dev_str}) done ({time.perf_counter() - t_fold0:.1f}s)")
+
+    s80._log(f"[{regime_name.upper()}] Dispatching {len(splits)} folds across {len(slots)} slots on {devices}...")
+    s88._run_jobs_dynamic(len(splits), slots, _fold_job)
+
+    # Deterministic fold-order aggregation
+    exp5a_sigs: dict[str, list[np.ndarray]] = {k: [] for k in exp5a_keys}
+    exp5a_st_sigs: dict[str, list[np.ndarray]] = {k: [] for k in exp5a_keys}
+    exp5b_scores: dict[str, dict[str, list[np.ndarray]]] = {a: {"yh": [], "ph": [], "yd": [], "pd": [], "stat": []} for a in exp5b_arms}
     exp5d_acc: dict[str, dict[str, list[np.ndarray]]] = {c: {"st_p": [], "sw_p": []} for c in ctrl_names}
     all_y_te, all_s_te, all_y_post, all_h_sw = [], [], [], []
     zero_ten_max_spread = 0.0
 
-    for fi, (fold_id, _fname, tr_idx, va_idx, te_idx) in enumerate(splits):
-        t_fold0 = time.perf_counter()
-        # Continuous 30s (1920-sample) streams
-        eeg_tr, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, tr_idx)
-        aud_tr_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, tr_idx)
-        aud_tr = np.ascontiguousarray(np.transpose(aud_tr_tkm, (0, 2, 3, 1)))
-        eeg_va, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, va_idx)
-        aud_va_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, va_idx)
-        aud_va = np.ascontiguousarray(np.transpose(aud_va_tkm, (0, 2, 3, 1)))
-        eeg_te, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, te_idx)
-        aud_te_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, te_idx)
-        aud_te = np.ascontiguousarray(np.transpose(aud_te_tkm, (0, 2, 3, 1)))
-
-        gu_tr, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, tr_idx)
-        gv_tr, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, tr_idx)
-        ry_tr, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, tr_idx)
-        ig_tr, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, tr_idx)
-        iv_tr, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, tr_idx)
-
-        gu_va, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, va_idx)
-        gv_va, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, va_idx)
-        ry_va, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, va_idx)
-        ig_va, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, va_idx)
-        iv_va, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, va_idx)
-
-        gu_te, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, te_idx)
-        gv_te, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, te_idx)
-        ry_te, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, te_idx)
-        ig_te, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, te_idx)
-        iv_te, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, te_idx)
-
-        x_tr_v3, y_tr, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, tr_idx)
-        x_va_v3, y_va, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, va_idx)
-        x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
-
-        # Load frozen calibrated V3
-        v3_models: list[V3RichLatentUnifiedNet] = []
-        for sv in seeds:
-            cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
-            m = V3RichLatentUnifiedNet().to(device)
-            m.load_state_dict(torch.load(str(cp), map_location=device, weights_only=True))
-            m.eval()
-            v3_models.append(m)
-        temp_t = float(cal_data.get(str(fold_id), {}).get("mean_T", 1.0))
-
-        def _infer_v3(x_arr: np.ndarray) -> np.ndarray:
-            chunks = []
-            with torch.no_grad():
-                for b0 in range(0, len(x_arr), 256):
-                    xt = torch.from_numpy(x_arr[b0 : b0 + 256]).to(device=device, dtype=torch.float32)
-                    chunks.append(np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0))
-            return np.concatenate(chunks, axis=0)
-
-        # Train prefix-causal multi-scale EEG model on 640-sample windows (~600 steps, 3x faster)
-        bs_eeg = 128 if device.type == "cuda" else 8
-        aud_tr_w = np.ascontiguousarray(np.transpose(aud_win[tr_idx], (0, 2, 3, 1)))
-        aud_va_w = np.ascontiguousarray(np.transpose(aud_win[va_idx], (0, 2, 3, 1)))
-        ms_eeg = _train_multiscale_eeg_fold(
-            eeg_win[tr_idx], aud_tr_w, y_all[tr_idx],
-            eeg_win[va_idx], aud_va_w, y_all[va_idx],
-            device=device, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
-        )
-
-        # Raw 64 Hz splices (zero synthetic turns)
-        def _splice_bundle(x_v3_a: np.ndarray, y_a: np.ndarray, e_a: np.ndarray, a_a: np.ndarray, gu_a: np.ndarray, gv_a: np.ndarray, ry_a: np.ndarray, ig_a: np.ndarray, iv_a: np.ndarray, seed_s: int):
-            yt_t = torch.from_numpy(y_a)
-            part = s96._make_partner(yt_t).numpy()
-            g = torch.Generator().manual_seed(int(seed_s))
-            h_sw_t, _ = s96.sample_switch_params(len(y_a), device=torch.device("cpu"), generator=g)
-            h_sw = h_sw_t.numpy().astype(np.int64)
-            x_v3_sw, _ = s100.make_raw_spliced_trajectories_no_synth(
-                torch.from_numpy(x_v3_a[part]), yt_t[part], torch.from_numpy(x_v3_a), yt_t, h_sw_t
-            )
-            return (
-                x_v3_sw.numpy().astype(np.float32),
-                make_raw_64hz_spliced_trials(e_a[part], e_a, h_sw),
-                make_raw_64hz_spliced_trials(a_a[part], a_a, h_sw, time_axis=3),
-                make_raw_64hz_spliced_trials(gu_a[part], gu_a, h_sw),
-                make_raw_64hz_spliced_trials(gv_a[part], gv_a, h_sw),
-                make_raw_64hz_spliced_trials(ry_a[part], ry_a, h_sw),
-                make_raw_64hz_spliced_trials(ig_a[part], ig_a, h_sw),
-                make_raw_64hz_spliced_trials(iv_a[part], iv_a, h_sw),
-                h_sw,
-            )
-
-        xv3_tr_sw, eeg_tr_sw, aud_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw, h_tr_sw = _splice_bundle(
-            x_tr_v3, y_tr, eeg_tr, aud_tr, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr, 1000 + fold_id
-        )
-        xv3_va_sw, eeg_va_sw, aud_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw, h_va_sw = _splice_bundle(
-            x_va_v3, y_va, eeg_va, aud_va, gu_va, gv_va, ry_va, ig_va, iv_va, 2000 + fold_id
-        )
-        xv3_te_sw, eeg_te_sw, aud_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw, h_te_sw = _splice_bundle(
-            x_te_v3, y_te, eeg_te, aud_te, gu_te, gv_te, ry_te, ig_te, iv_te, 20260 + seeds[0] % 97
-        )
-
-        # Infer V3 & Multi-Scale EEG on steady + spliced
-        p_tr_st, p_tr_sw = s101.softmax_np(_infer_v3(x_tr_v3), temp_t), s101.softmax_np(_infer_v3(xv3_tr_sw), temp_t)
-        p_va_st, p_va_sw = s101.softmax_np(_infer_v3(x_va_v3), temp_t), s101.softmax_np(_infer_v3(xv3_va_sw), temp_t)
-        p_te_st, p_te_sw = s101.softmax_np(_infer_v3(x_te_v3), temp_t), s101.softmax_np(_infer_v3(xv3_te_sw), temp_t)
-
-        ms_tr_st, ms_tr_sw = _infer_multiscale_eeg(ms_eeg, eeg_tr, aud_tr, device), _infer_multiscale_eeg(ms_eeg, eeg_tr_sw, aud_tr_sw, device)
-        ms_va_st, ms_va_sw = _infer_multiscale_eeg(ms_eeg, eeg_va, aud_va, device), _infer_multiscale_eeg(ms_eeg, eeg_va_sw, aud_va_sw, device)
-        ms_te_st, ms_te_sw = _infer_multiscale_eeg(ms_eeg, eeg_te, aud_te, device), _infer_multiscale_eeg(ms_eeg, eeg_te_sw, aud_te_sw, device)
-
-        ten_tr_st = build_ten_features(p_tr_st, ms_tr_st, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr)
-        ten_tr_sw = build_ten_features(p_tr_sw, ms_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw)
-        ten_va_st = build_ten_features(p_va_st, ms_va_st, gu_va, gv_va, ry_va, ig_va, iv_va)
-        ten_va_sw = build_ten_features(p_va_sw, ms_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw)
-        ten_te_st = build_ten_features(p_te_st, ms_te_st, gu_te, gv_te, ry_te, ig_te, iv_te)
-        ten_te_sw = build_ten_features(p_te_sw, ms_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw)
-
-        # EXP-05A accumulators
-        for idx_h, key_h in enumerate(("eeg_0.5s", "eeg_1.0s", "eeg_2.0s", "eeg_5.0s", "eeg_10.0s")):
-            exp5a_sigs[key_h].append(ms_te_sw[:, :, :, idx_h])
-            exp5a_st_sigs[key_h].append(ms_te_st[:, :, :, idx_h])
-        exp5a_sigs["world_gaze"].append(ten_te_sw[:, :, :, 12])
-        exp5a_st_sigs["world_gaze"].append(ten_te_st[:, :, :, 12])
-        exp5a_sigs["frozen_v3"].append(p_te_sw)
-        exp5a_st_sigs["frozen_v3"].append(p_te_st)
-
-        # Targets for TEN: destination speaker at every hop + transition window [h_sw, h_sw+6)
-        def _ten_targets(y_pre_a: np.ndarray, h_arr: np.ndarray, t_hops: int = 60) -> tuple[np.ndarray, np.ndarray]:
-            part = s96._make_partner(torch.from_numpy(y_pre_a)).numpy()
-            yd = np.zeros((len(y_pre_a), t_hops), dtype=np.int64)
-            yh = np.zeros((len(y_pre_a), t_hops), dtype=np.float32)
-            for i in range(len(y_pre_a)):
-                h0 = int(h_arr[i])
-                yd[i, :h0] = int(y_pre_a[part[i]])
-                yd[i, h0:] = int(y_pre_a[i])
-                yh[i, h0 : min(t_hops, h0 + 6)] = 1.0
-            return yd, yh
-
-        yd_tr_sw, yh_tr_sw = _ten_targets(y_tr, h_tr_sw)
-        yd_va_sw, yh_va_sw = _ten_targets(y_va, h_va_sw)
-        yd_te_sw, yh_te_sw = _ten_targets(y_te, h_te_sw)
-
-        yd_tr_all = np.concatenate([np.broadcast_to(y_tr[:, None], (len(y_tr), 60)), yd_tr_sw], axis=0)
-        yh_tr_all = np.concatenate([np.zeros((len(y_tr), 60), dtype=np.float32), yh_tr_sw], axis=0)
-        yd_va_all = np.concatenate([np.broadcast_to(y_va[:, None], (len(y_va), 60)), yd_va_sw], axis=0)
-        yh_va_all = np.concatenate([np.zeros((len(y_va), 60), dtype=np.float32), yh_va_sw], axis=0)
-
-        f_tr_all = np.concatenate([ten_tr_st, ten_tr_sw], axis=0)
-        f_va_all = np.concatenate([ten_va_st, ten_va_sw], axis=0)
-        f_te_all = np.concatenate([ten_te_st, ten_te_sw], axis=0)
-        yd_te_all = np.concatenate([np.broadcast_to(y_te[:, None], (len(y_te), 60)), yd_te_sw], axis=0)
-        yh_te_all = np.concatenate([np.zeros((len(y_te), 60), dtype=np.float32), yh_te_sw], axis=0)
-
-        # EXP-05B/C: Train 1 modality-dropout TEN model per fold & evaluate all 7 ablation arms
-        stat_mask_te = (np.max(f_te_all[:, :, :, 14], axis=-1) < 0.0873)
-        ten_full_model = _train_ten_fold(
-            f_tr_all, yd_tr_all, yh_tr_all, f_va_all, yd_va_all, yh_va_all,
-            device=device, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id,
-        )
+    for fr in fold_results:
+        assert fr is not None
+        for k in exp5a_keys:
+            exp5a_sigs[k].append(fr["5a_sw"][k])
+            exp5a_st_sigs[k].append(fr["5a_st"][k])
         for arm in exp5b_arms:
-            te_m = _mask_ten_modalities(f_te_all, arm)
-            with torch.no_grad():
-                out_te = ten_full_model(torch.from_numpy(te_m).to(device=device, dtype=torch.float32))
-                ph = out_te["hazard_prob"].cpu().numpy()
-                pd = out_te["dest_probs"].cpu().numpy()
-            exp5b_scores[arm]["yh"].append(yh_te_all)
-            exp5b_scores[arm]["ph"].append(ph)
-            exp5b_scores[arm]["yd"].append(yd_te_all)
-            exp5b_scores[arm]["pd"].append(pd)
-            exp5b_scores[arm]["stat"].append(stat_mask_te)
-
-        assert ten_full_model is not None
-        with torch.no_grad():
-            z_out = ten_full_model(torch.zeros((2, 60, p_te_st.shape[-1], TEN_FEATURE_DIM), device=device))
-            qd = z_out["dest_probs"].cpu().numpy()
-            zero_ten_max_spread = max(zero_ten_max_spread, float(np.max(np.abs(qd - 0.25))))
-
-            out_st_ten = ten_full_model(torch.from_numpy(ten_te_st).to(device=device, dtype=torch.float32))
-            out_sw_ten = ten_full_model(torch.from_numpy(ten_te_sw).to(device=device, dtype=torch.float32))
-            hz_st, q_st = out_st_ten["hazard_prob"].cpu().numpy(), out_st_ten["dest_probs"].cpu().numpy()
-            hz_sw, q_sw = out_sw_ten["hazard_prob"].cpu().numpy(), out_sw_ten["dest_probs"].cpu().numpy()
-
-        # EXP-05D Equalized Controller Comparison
-        p_shared_st = s103.compute_shared_posterior_batch(x_te_v3, p_te_st, hz_st)
-        p_shared_sw = s103.compute_shared_posterior_batch(xv3_te_sw, p_te_sw, hz_sw)
-        exp5d_acc["v3_argmax"]["st_p"].append(p_te_st.argmax(axis=-1))
-        exp5d_acc["v3_argmax"]["sw_p"].append(p_te_sw.argmax(axis=-1))
-        exp5d_acc["shared_sticky_hmm"]["st_p"].append(s103._rollout_decision_rule("shared_sticky_hmm", p_shared_st, hz_st))
-        exp5d_acc["shared_sticky_hmm"]["sw_p"].append(s103._rollout_decision_rule("shared_sticky_hmm", p_shared_sw, hz_sw))
-        exp5d_acc["transition_hmm"]["st_p"].append(s103._rollout_decision_rule("shared_transition_hmm", p_shared_st, hz_st))
-        exp5d_acc["transition_hmm"]["sw_p"].append(s103._rollout_decision_rule("shared_transition_hmm", p_shared_sw, hz_sw))
-
-        # 5-state DestinationAwareHMMController
-        def _roll_5state(ps_arr: np.ndarray, hz_arr: np.ndarray, q_arr: np.ndarray) -> np.ndarray:
-            pr = np.zeros(ps_arr.shape[:2], dtype=np.int64)
-            for bi in range(ps_arr.shape[0]):
-                c5 = DestinationAwareHMMController(k_cand=ps_arr.shape[-1])
-                for ti in range(ps_arr.shape[1]):
-                    pr[bi, ti] = int(c5.update(ps_arr[bi, ti], float(hz_arr[bi, ti]), q_arr[bi, ti])["selected"])
-            return pr
-
-        exp5d_acc["ten_dest_hmm_5state"]["st_p"].append(_roll_5state(p_te_st, hz_st, q_st))
-        exp5d_acc["ten_dest_hmm_5state"]["sw_p"].append(_roll_5state(p_te_sw, hz_sw, q_sw))
-
-        all_y_te.append(y_te)
-        all_s_te.append(s_te)
-        all_y_post.append(y_te)
-        all_h_sw.append(h_te_sw)
-        s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{len(splits)} done ({time.perf_counter() - t_fold0:.1f}s)")
+            for fk in ("yh", "ph", "yd", "pd", "stat"):
+                exp5b_scores[arm][fk].append(fr["5b"][arm][fk])
+        for cname in ctrl_names:
+            exp5d_acc[cname]["st_p"].append(fr["5d"][cname]["st_p"])
+            exp5d_acc[cname]["sw_p"].append(fr["5d"][cname]["sw_p"])
+        zero_ten_max_spread = max(zero_ten_max_spread, fr["zero_spread"])
+        all_y_te.append(fr["y_te"])
+        all_s_te.append(fr["s_te"])
+        all_y_post.append(fr["y_te"])
+        all_h_sw.append(fr["h_te_sw"])
 
     y_te_cat = np.concatenate(all_y_te)
     s_te_cat = np.concatenate(all_s_te)
@@ -599,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
 
     with np.load(str(args.b2_npz), allow_pickle=True) as zb:
         eeg_win = np.asarray(zb["eeg"], dtype=np.float32)
@@ -637,7 +684,8 @@ def main(argv: list[str] | None = None) -> int:
             regime_name=rname, splits=splits, eeg_win=eeg_win, aud_win=aud_win,
             g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
             win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
-            ckpt_dir=cdir, seeds=seeds, device=device, eeg_epochs=args.eeg_epochs, ten_epochs=args.ten_epochs,
+            ckpt_dir=cdir, seeds=seeds, devices=devices, streams_per_gpu=2,
+            eeg_epochs=args.eeg_epochs, ten_epochs=args.ten_epochs,
         )
         report["regimes"][rname] = res
 

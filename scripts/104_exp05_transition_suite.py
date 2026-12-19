@@ -127,6 +127,8 @@ def _train_multiscale_eeg_fold(
     best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     n_tr = eeg_tr_t.shape[0]
     gen = torch.Generator(device=device).manual_seed(int(seed))
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     for _ in range(int(epochs)):
         model.train()
@@ -134,23 +136,25 @@ def _train_multiscale_eeg_fold(
         for s0 in range(0, n_tr, int(batch_size)):
             b = perm[s0 : s0 + int(batch_size)]
             opt.zero_grad(set_to_none=True)
-            # Sample 6 random hops >= 8 per batch for fast, low-memory multi-scale training
             sel_hops = torch.randint(8, 60, (6,), generator=gen, device=device).tolist()
-            h_sel = model.forward_all_hops(eeg_tr_t[b], aud_tr_t[b], hops_to_eval=sel_hops)  # (B, 6, K, 5)
-            yb = y_tr_t[b].unsqueeze(1).unsqueeze(-1).expand(-1, h_sel.shape[1], h_sel.shape[3])
-            loss = F.cross_entropy(h_sel.permute(0, 1, 3, 2).reshape(-1, h_sel.shape[2]), yb.reshape(-1))
-            loss.backward()
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                h_sel = model.forward_all_hops(eeg_tr_t[b], aud_tr_t[b], hops_to_eval=sel_hops)
+                yb = y_tr_t[b].unsqueeze(1).unsqueeze(-1).expand(-1, h_sel.shape[1], h_sel.shape[3])
+                loss = F.cross_entropy(h_sel.float().permute(0, 1, 3, 2).reshape(-1, h_sel.shape[2]), yb.reshape(-1))
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
 
         model.eval()
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             va_mh = []
             for s0 in range(0, eeg_va_t.shape[0], int(batch_size)):
                 va_mh.append(model.forward_all_hops(eeg_va_t[s0 : s0 + int(batch_size)], aud_va_t[s0 : s0 + int(batch_size)], hops_to_eval=[15, 25, 35, 45, 55]))
             va_cat = torch.cat(va_mh, dim=0)
             yv = y_va_t.unsqueeze(1).unsqueeze(-1).expand(-1, va_cat.shape[1], va_cat.shape[3])
-            vl = float(F.cross_entropy(va_cat.permute(0, 1, 3, 2).reshape(-1, va_cat.shape[2]), yv.reshape(-1)).item())
+            vl = float(F.cross_entropy(va_cat.float().permute(0, 1, 3, 2).reshape(-1, va_cat.shape[2]), yv.reshape(-1)).item())
             if vl < best_loss:
                 best_loss = vl
                 best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -165,13 +169,15 @@ def _infer_multiscale_eeg(
     eeg_np: np.ndarray,
     aud_np: np.ndarray,
     device: torch.device,
-    batch_size: int = 32,
+    batch_size: int = 128,
 ) -> np.ndarray:
     chunks = []
-    with torch.no_grad():
-        for s0 in range(0, len(eeg_np), int(batch_size)):
-            eb = torch.from_numpy(eeg_np[s0 : s0 + int(batch_size)]).to(device=device, dtype=torch.float32)
-            ab = torch.from_numpy(aud_np[s0 : s0 + int(batch_size)]).to(device=device, dtype=torch.float32)
+    use_amp = device.type == "cuda"
+    bs = int(batch_size) if use_amp else 8
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+        for s0 in range(0, len(eeg_np), bs):
+            eb = torch.from_numpy(eeg_np[s0 : s0 + bs]).to(device=device, dtype=torch.float32)
+            ab = torch.from_numpy(aud_np[s0 : s0 + bs]).to(device=device, dtype=torch.float32)
             chunks.append(model.forward_all_hops(eb, ab).float().cpu().numpy())
     return np.concatenate(chunks, axis=0)
 
@@ -229,8 +235,17 @@ def _train_ten_fold(
         perm = torch.randperm(xtr.shape[0], generator=gen, device=device)
         for s0 in range(0, xtr.shape[0], int(batch_size)):
             b = perm[s0 : s0 + int(batch_size)]
+            xb = xtr[b].clone()
+            # Modality dropout during TEN training so no single sensor becomes a crutch
+            drop_r = torch.rand((xb.shape[0], 3), generator=gen, device=device)
+            if bool((drop_r[:, 0] < 0.15).any()):
+                xb[drop_r[:, 0] < 0.15, :, :, 0:12] = 0.0
+            if bool((drop_r[:, 1] < 0.15).any()):
+                xb[drop_r[:, 1] < 0.15, :, :, 12:14] = 0.0
+            if bool((drop_r[:, 2] < 0.15).any()):
+                xb[drop_r[:, 2] < 0.15, :, :, 14:15] = 0.0
             opt.zero_grad(set_to_none=True)
-            loss = compute_ten_loss(model(xtr[b]), ydtr[b], yhtr[b])
+            loss = compute_ten_loss(model(xb), ydtr[b], yhtr[b])
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -302,7 +317,8 @@ def run_exp05_regime(
     all_y_te, all_s_te, all_y_post, all_h_sw = [], [], [], []
     zero_ten_max_spread = 0.0
 
-    for fold_id, _fname, tr_idx, va_idx, te_idx in splits:
+    for fi, (fold_id, _fname, tr_idx, va_idx, te_idx) in enumerate(splits):
+        t_fold0 = time.perf_counter()
         # Continuous 30s (1920-sample) streams
         eeg_tr, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, tr_idx)
         aud_tr_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, tr_idx)
@@ -355,7 +371,7 @@ def run_exp05_regime(
             return np.concatenate(chunks, axis=0)
 
         # Train prefix-causal multi-scale EEG model (0.5s, 1s, 2s, 5s, 10s)
-        bs_eeg = 32 if device.type == "cuda" else 4
+        bs_eeg = 64 if device.type == "cuda" else 4
         ms_eeg = _train_multiscale_eeg_fold(
             eeg_tr, aud_tr, y_tr, eeg_va, aud_va, y_va, device=device, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id
         )
@@ -444,18 +460,16 @@ def run_exp05_regime(
         yd_te_all = np.concatenate([np.broadcast_to(y_te[:, None], (len(y_te), 60)), yd_te_sw], axis=0)
         yh_te_all = np.concatenate([np.zeros((len(y_te), 60), dtype=np.float32), yh_te_sw], axis=0)
 
-        # EXP-05B modality ablation arms + stationary-head mask (< 5 deg/s = 0.0873 rad/s)
+        # EXP-05B/C: Train 1 modality-dropout TEN model per fold & evaluate all 7 ablation arms
         stat_mask_te = (np.max(f_te_all[:, :, :, 14], axis=-1) < 0.0873)
-        ten_full_model: TransitionEvidenceNet | None = None
+        ten_full_model = _train_ten_fold(
+            f_tr_all, yd_tr_all, yh_tr_all, f_va_all, yd_va_all, yh_va_all,
+            device=device, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id,
+        )
         for arm in exp5b_arms:
-            tr_m = _mask_ten_modalities(f_tr_all, arm)
-            va_m = _mask_ten_modalities(f_va_all, arm)
             te_m = _mask_ten_modalities(f_te_all, arm)
-            ten_m = _train_ten_fold(tr_m, yd_tr_all, yh_tr_all, va_m, yd_va_all, yh_va_all, device=device, epochs=ten_epochs, seed=seeds[0] + fold_id)
-            if arm == "all_modalities":
-                ten_full_model = ten_m
             with torch.no_grad():
-                out_te = ten_m(torch.from_numpy(te_m).to(device=device, dtype=torch.float32))
+                out_te = ten_full_model(torch.from_numpy(te_m).to(device=device, dtype=torch.float32))
                 ph = out_te["hazard_prob"].cpu().numpy()
                 pd = out_te["dest_probs"].cpu().numpy()
             exp5b_scores[arm]["yh"].append(yh_te_all)
@@ -501,6 +515,7 @@ def run_exp05_regime(
         all_s_te.append(s_te)
         all_y_post.append(y_te)
         all_h_sw.append(h_te_sw)
+        s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{len(splits)} done ({time.perf_counter() - t_fold0:.1f}s)")
 
     y_te_cat = np.concatenate(all_y_te)
     s_te_cat = np.concatenate(all_s_te)
@@ -572,8 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--regime", type=str, choices=["loto", "loso", "both"], default="both")
     p.add_argument("--loso-group-size", type=int, default=4)
     p.add_argument("--seeds", type=str, default="42,100,2026")
-    p.add_argument("--eeg-epochs", type=int, default=8)
-    p.add_argument("--ten-epochs", type=int, default=20)
+    p.add_argument("--eeg-epochs", type=int, default=5)
+    p.add_argument("--ten-epochs", type=int, default=12)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "v3_exp05_suite")
     args = p.parse_args(argv)
 

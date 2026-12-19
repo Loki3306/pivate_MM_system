@@ -205,12 +205,12 @@ def train_v3_unified_fold(
     patience: int = 10,
     batch_size: int = 64,
     lr: float = 1.5e-3,
-    lambda_kl: float = 0.4,
+    lambda_kl: float = 0.8,
     kl_temp: float = 1.5,
     focal_alpha: float = 0.75,
     focal_gamma: float = 2.0,
-    focal_pos_weight: float = 1.5,
-    switch_loss_weight: float = 0.25,
+    focal_pos_weight: float = 4.0,
+    switch_loss_weight: float = 0.35,
     p_drop_eeg: float = 0.10,
     p_drop_gaze: float = 0.20,
     p_drop_imu: float = 0.15,
@@ -382,7 +382,7 @@ def train_v3_unified_fold(
                 va_sw_f1 = (2.0 * tp_v) / max(1.0, 2.0 * tp_v + fp_v + fn_v)
                 va_fa = float((va_st_prob >= 0.5).float().mean().item())
 
-            sel = 0.65 * va_acc + 0.25 * va_sw_acc + 0.10 * va_sw_f1 - 0.50 * va_fa
+            sel = 0.80 * va_acc + 0.15 * va_sw_acc + 0.05 * va_sw_f1 - 0.50 * va_fa
             sch.step(sel)
             sc = (round(sel, 5), -va_ce)
             if sc > best_score:
@@ -554,12 +554,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--patience", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1.5e-3)
-    p.add_argument("--lambda-kl", type=float, default=0.4)
+    p.add_argument("--lambda-kl", type=float, default=0.8)
     p.add_argument("--kl-temp", type=float, default=1.5)
     p.add_argument("--focal-alpha", type=float, default=0.75)
     p.add_argument("--focal-gamma", type=float, default=2.0)
-    p.add_argument("--focal-pos-weight", type=float, default=1.5)
-    p.add_argument("--switch-loss-weight", type=float, default=0.25)
+    p.add_argument("--focal-pos-weight", type=float, default=4.0)
+    p.add_argument("--switch-loss-weight", type=float, default=0.35)
     p.add_argument("--p-drop-eeg", type=float, default=0.10)
     p.add_argument("--p-drop-gaze", type=float, default=0.20)
     p.add_argument("--p-drop-imu", type=float, default=0.15)

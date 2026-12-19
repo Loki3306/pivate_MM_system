@@ -235,19 +235,27 @@ def _apply_bocpd_batch(
     log_post = np.zeros((bsz, t_hops, k_cand), dtype=np.float32)
     cp_prob = np.zeros((bsz, t_hops), dtype=np.float32)
     for b in range(bsz):
-        flt = CausalBOCPDAttentionFilter(k_max=k_cand, r_max=20, dt_sec=0.5, beta=1.0)
+        flt = CausalBOCPDAttentionFilter(
+            k_max=k_cand,
+            r_max=20,
+            dt_sec=0.5,
+            beta=0.5,
+            base_hazard=0.005,
+            onset_hazard_max=0.25,
+        )
         prev_gaze = x_np[b, 0, :, 24]
         for t in range(t_hops):
-            s_2s = x_np[b, t, :, 0] + 0.5 * x_np[b, t, :, 24]
-            s_5s = x_np[b, t, :, 1] + 0.5 * x_np[b, t, :, 5]
+            s_2s = 2.0 * (x_np[b, t, :, 0] + 0.5 * x_np[b, t, :, 24])
+            s_5s = 1.5 * (x_np[b, t, :, 1] + 0.5 * x_np[b, t, :, 5])
             s_10s = logits_np[b, t, :]
             scores_mh = np.stack([s_2s, s_5s, s_10s], axis=-1)
-            gaze_jump = max(0.0, float(np.linalg.norm(x_np[b, t, :, 24] - prev_gaze)) - 0.6)
+            gaze_jump = max(0.0, float(np.linalg.norm(x_np[b, t, :, 24] - prev_gaze)) - 0.8)
             prev_gaze = x_np[b, t, :, 24]
-            onset = float(np.clip(max(float(swp_np[b, t]), 0.6 * gaze_jump), 0.0, 1.0))
+            onset = float(np.clip(max(float(swp_np[b, t]), 0.5 * gaze_jump), 0.0, 1.0))
             p_t = flt.step(s_10s, onset=onset, scores_mh=scores_mh)
             log_post[b, t, :] = np.log(np.clip(p_t, 1e-8, 1.0))
-            cp_prob[b, t] = float(flt.changepoint_prob)
+            # Exclude t < 3 startup warm-up from changepoint alarm
+            cp_prob[b, t] = float(flt.changepoint_prob) if t >= 3 else 0.0
     return log_post, cp_prob
 
 

@@ -395,10 +395,10 @@ def run_aasd_benchmark(
         with ctx:
             tr_m, va_m, te_m = fold_masks[fi]
 
-            # Train PrefixCausalMultiScaleEEGNet directly on 60s trials (mode label per hop!)
+            # Train PrefixCausalMultiScaleEEGNet directly on 60s trials with strong regularization
             torch.manual_seed(seed + fi)
-            ms_net = PrefixCausalMultiScaleEEGNet(n_eeg_ch=int(eeg.shape[-1])).to(dev)
-            opt = torch.optim.AdamW(ms_net.parameters(), lr=2.5e-3, weight_decay=1e-4)
+            ms_net = PrefixCausalMultiScaleEEGNet(n_eeg_ch=int(eeg.shape[-1]), dropout=0.3).to(dev)
+            opt = torch.optim.AdamW(ms_net.parameters(), lr=1e-3, weight_decay=1e-2)
             scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda"))
 
             etr = torch.from_numpy(eeg[tr_m]).to(dev)

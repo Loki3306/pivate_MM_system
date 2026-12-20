@@ -166,3 +166,6 @@ def test_scripts_105_exp06_end_to_end_smoke(tmp_path: Path) -> None:
     )
     assert res["zero_all_max_spread"] < 1e-5
     assert len(res["arms"]) == 9
+    for av in res["arms"].values():
+        for k in ("steady_acc_30s", "debounced_events_per_hour", "miss_rate", "p50_latency_sec", "expected_switch_duration_sec", "new_target_gain_release_p50_sec"):
+            assert k in av

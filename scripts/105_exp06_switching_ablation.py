@@ -643,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--regime", type=str, choices=["loto", "loso", "both"], default="both")
     p.add_argument("--loso-group-size", type=int, default=4)
     p.add_argument("--seeds", type=str, default="42,100,2026")
-    p.add_argument("--eeg-epochs", type=int, default=20)
+    p.add_argument("--eeg-epochs", type=int, default=12)
     p.add_argument("--ten-epochs", type=int, default=16)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "v3_exp06_switching")
     args = p.parse_args(argv)
@@ -696,14 +696,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n=== EXP-06A-I ABLATION [{rname.upper()}] (zero_all={res['zero_all_max_spread']:.2e} | EEG 1s/10s: base={es['base_1s']:.3f}/{es['base_10s']:.3f} wh={es['whiten_1s']:.3f}/{es['whiten_10s']:.3f} dist={es['distill_1s']:.3f}/{es['distill_10s']:.3f}) ===")
         for aname, av in res["arms"].items():
             print(
-                f"  {aname:21s} | 30s={av['steady_30s_acc']:.3f}[{av['steady_30s_ci95_lo']:.2f},{av['steady_30s_ci95_hi']:.2f}] "
-                f"| TrDest={av['dest_acc_transition_only']:.3f} | DebFA={av['debounced_fa_per_hr']:5.1f} "
-                f"| Miss={av['miss_rate']*100:4.1f}% P50={av['p50_latency_sec']:4.2f}s | RelP50={av['new_target_gain_release_p50_sec']:4.2f}s"
+                f"  {aname:21s} | 30s={av['steady_acc_30s']:.3f}[{av['steady_30s_ci95_lo']:.2f},{av['steady_30s_ci95_hi']:.2f}] "
+                f"| TrDest={av['dest_acc_transition_only']:.3f} | DebFA={av['debounced_events_per_hour']:5.1f} "
+                f"| Miss={av['miss_rate']*100:4.1f}% P50={av['p50_latency_sec']:4.2f}s ESD={av['expected_switch_duration_sec']:4.2f}s | RelP50={av['new_target_gain_release_p50_sec']:4.2f}s"
             )
+        out_json = args.out_dir / "exp06_switching_ablation.json"
+        out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    out_json = args.out_dir / "exp06_switching_ablation.json"
-    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    s80._log(f"Saved EXP-06 report to {out_json} ({time.perf_counter() - t0:.1f}s)")
+    s80._log(f"Saved EXP-06 report to {args.out_dir / 'exp06_switching_ablation.json'} ({time.perf_counter() - t0:.1f}s)")
     return 0
 
 

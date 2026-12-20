@@ -837,6 +837,8 @@ class ProductControllerConfig:
     dwell_hops: int = 5
     anchor_hops: int = 4
     max_uncertainty: float = 0.985
+    enable_ten_suspect: bool = False
+    ten_hazard_thresh: float = 0.45
 
 
 class ProductTriggerVerifyController:
@@ -980,7 +982,8 @@ class ProductTriggerVerifyController:
             }
 
         # Exact zero / pure-noise deadzone: never hallucinate switches without signal
-        if unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh and sqi_val < 0.05:
+        ten_hz_pre = float(np.clip(ten_hazard, 0.0, 1.0)) if (ten_hazard is not None and np.isfinite(ten_hazard)) else 0.0
+        if unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh and sqi_val < 0.05 and ten_hz_pre < 0.20:
             self.state = TransitionState.UNCERTAIN
             self.proposed_candidate = None
             self.suspect_hops = 0
@@ -1054,13 +1057,19 @@ class ProductTriggerVerifyController:
             self.suspect_hops += 1
             prop_kin_margin = float(kin_vec[prop] - kin_vec[cur])
             prop_kin_active = prop_kin_margin >= 0.45 * self.cfg.kin_trigger_thresh
+            prop_ten_active = bool(
+                self.cfg.enable_ten_suspect
+                and (ten_hz >= 0.5 * self.cfg.ten_hazard_thresh)
+                and (qd is not None and qd[prop] > qd[cur] or pe[prop] > pe[cur])
+            )
+            prop_hazard_active = prop_kin_active or prop_ten_active
 
             # Covert-Attention Veto:
             # 1) Immediate veto if casual glance returned before cortical confirmation (`glance_dropped`)
             # 2) Delayed cortical veto after `clean_eeg_veto_hops` (3.5s) if sustained gaze still clashes
             #    with clean EEG tracking `current` (prevents killing genuine switches during 1-3s EEG lag).
             glance_dropped = (
-                (not prop_kin_active)
+                (not prop_hazard_active)
                 and (self.suspect_hops >= self.cfg.veto_min_hops)
                 and (self.llr[prop] < 0.6 * self.cfg.confirm_llr_thresh)
             )
@@ -1130,18 +1139,30 @@ class ProductTriggerVerifyController:
                 "used_eog_fallback": not using_optical,
             }
 
-        # Enter SUSPECTED on fast kinematic trigger
-        if kin_triggered and self.hops_since_switch >= self.cfg.dwell_hops:
-            self.proposed_candidate = kin_cand
+        # Enter SUSPECTED on fast kinematic trigger or (when enabled) TEN hazard + separate destination evidence
+        ten_triggered = False
+        ten_dest_cand = cur
+        if self.cfg.enable_ten_suspect and ten_hz >= self.cfg.ten_hazard_thresh:
+            dest_score = 0.45 * np.log(pe) + 0.35 * np.log(ps) + (0.55 * np.log(qd) if qd is not None else 0.0)
+            if vad_vec is not None and any_speech:
+                dest_score = np.where(vad_vec < self.cfg.min_switch_vad, -1e9, dest_score)
+            dest_score[cur] = -1e9
+            ten_dest_cand = int(np.argmax(dest_score))
+            if dest_score[ten_dest_cand] > -1e8:
+                ten_triggered = True
+
+        if (kin_triggered or ten_triggered) and self.hops_since_switch >= self.cfg.dwell_hops:
+            prop_cand = kin_cand if kin_triggered else ten_dest_cand
+            self.proposed_candidate = prop_cand
             self.suspect_hops = 1
-            self.llr[kin_cand] = max(0.0, self.llr[kin_cand])
+            self.llr[prop_cand] = max(0.0, self.llr[prop_cand])
             self.state = TransitionState.SUSPECTED
             return {
                 "state": self.state.name,
                 "selected": cur,
-                "suspect": kin_cand,
+                "suspect": prop_cand,
                 "change": False,
-                "kinematic_hazard": kin_hazard,
+                "kinematic_hazard": max(kin_hazard, ten_hz if ten_triggered else 0.0),
                 "vetoed": False,
                 "used_eog_fallback": not using_optical,
             }
@@ -1244,3 +1265,133 @@ class CalibratedLogLinearFusion:
         z = z - np.max(z, axis=-1, keepdims=True)
         ez = np.exp(z)
         return (ez / np.maximum(np.sum(ez, axis=-1, keepdims=True), 1e-12)).astype(np.float32)
+
+
+def rollout_product_controller(
+    p_steady: np.ndarray,
+    *,
+    eeg_probs: np.ndarray,
+    sqi_hop: np.ndarray,
+    gaze_scores: np.ndarray,
+    gaze_conf: np.ndarray,
+    imu_turn: np.ndarray,
+    vad: np.ndarray,
+    ear_eog: np.ndarray,
+    ten_dest: np.ndarray,
+    ten_hazard: np.ndarray,
+    config: ProductControllerConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Roll out ``ProductTriggerVerifyController`` over `(N, T, K)` streams."""
+    n_b, n_t, k_c = p_steady.shape
+    preds = np.zeros((n_b, n_t), dtype=np.int64)
+    states = np.empty((n_b, n_t), dtype=object)
+    suspects = np.zeros((n_b, n_t), dtype=np.int64)
+    ctrl = ProductTriggerVerifyController(k_cand=k_c, config=config)
+    for bi in range(n_b):
+        ctrl.reset()
+        for ti in range(n_t):
+            res = ctrl.update(
+                p_steady[bi, ti],
+                eeg_probs=eeg_probs[bi, ti],
+                sqi=float(sqi_hop[bi, ti]),
+                gaze_scores=gaze_scores[bi, ti],
+                gaze_conf=float(gaze_conf[bi, ti]),
+                imu_turn_toward=imu_turn[bi, ti],
+                vad=vad[bi, ti],
+                ear_eog_scores=ear_eog[bi, ti],
+                ten_dest=ten_dest[bi, ti],
+                ten_hazard=float(ten_hazard[bi, ti]),
+            )
+            preds[bi, ti] = int(res["selected"])
+            states[bi, ti] = res["state"]
+            suspects[bi, ti] = int(res["suspect"])
+    return preds, states, suspects
+
+
+def calibrate_trigger_verify_pareto(
+    val_st: dict[str, np.ndarray],
+    val_sw: dict[str, np.ndarray],
+    y_st: np.ndarray,
+    y_post: np.ndarray,
+    h_sw: np.ndarray,
+    *,
+    enable_ten_suspect: bool = True,
+    acc_floor: float = 0.65,
+    rel_p50_ceil: float = 4.0,
+) -> tuple[ProductControllerConfig, dict[str, Any], list[dict[str, Any]]]:
+    """Constrained validation-only Pareto calibration for ``ProductControllerConfig``.
+
+    Minimizes ``(FA/hr / 100.0) + 2.0 * Miss + 0.15 * ESD + 0.20 * P50`` subject to
+    ``steady_acc_30s >= acc_floor`` and ``rel_p50_sec <= rel_p50_ceil``, with graceful
+    minimum-violation fallback if no candidate satisfies both constraints on a fold.
+    """
+    candidates: list[ProductControllerConfig] = []
+    for dwell in (5, 7, 9):
+        for ten_th in (0.35, 0.45, 0.58):
+            for c_llr in (0.95, 1.25, 1.65):
+                for s_llr in (1.20, 1.60, 2.05):
+                    if s_llr < c_llr:
+                        continue
+                    candidates.append(
+                        ProductControllerConfig(
+                            dwell_hops=dwell,
+                            ten_hazard_thresh=ten_th,
+                            confirm_llr_thresh=c_llr,
+                            slow_confirm_llr_thresh=s_llr,
+                            enable_ten_suspect=enable_ten_suspect,
+                        )
+                    )
+
+    frontier: list[dict[str, Any]] = []
+    best_feas: tuple[float, ProductControllerConfig, dict[str, Any]] | None = None
+    best_fallback: tuple[float, ProductControllerConfig, dict[str, Any]] | None = None
+
+    for cfg in candidates:
+        st_p, st_s, st_u = rollout_product_controller(
+            val_st["p_steady"], eeg_probs=val_st["eeg_probs"], sqi_hop=val_st["sqi_hop"],
+            gaze_scores=val_st["gaze_scores"], gaze_conf=val_st["gaze_conf"], imu_turn=val_st["imu_turn"],
+            vad=val_st["vad"], ear_eog=val_st["ear_eog"], ten_dest=val_st["ten_dest"], ten_hazard=val_st["ten_hazard"],
+            config=cfg,
+        )
+        sw_p, sw_s, sw_u = rollout_product_controller(
+            val_sw["p_steady"], eeg_probs=val_sw["eeg_probs"], sqi_hop=val_sw["sqi_hop"],
+            gaze_scores=val_sw["gaze_scores"], gaze_conf=val_sw["gaze_conf"], imu_turn=val_sw["imu_turn"],
+            vad=val_sw["vad"], ear_eog=val_sw["ear_eog"], ten_dest=val_sw["ten_dest"], ten_hazard=val_sw["ten_hazard"],
+            config=cfg,
+        )
+        m = compute_event_switch_metrics(st_p, y_st, sw_p, y_post, h_sw)
+        g_asym = simulate_asymmetric_gain_trajectory(sw_p, sw_s, sw_u, y_post=y_post, h_switch=h_sw, k_cand=val_st["p_steady"].shape[-1])
+        rel_p50 = float(g_asym["new_target_gain_release_p50_sec"])
+        p50 = float(m["p50_latency_sec"]) if np.isfinite(m["p50_latency_sec"]) else 20.0
+        esd = float(m["expected_switch_duration_sec"]) if np.isfinite(m["expected_switch_duration_sec"]) else 20.0
+        debfa = float(m["debounced_events_per_hour"])
+        miss = float(m["miss_rate"])
+        acc30 = float(m["steady_acc_30s"])
+
+        obj = (debfa / 100.0) + 2.0 * miss + 0.15 * esd + 0.20 * p50
+        viol = max(0.0, acc_floor - acc30) * 10.0 + (max(0.0, rel_p50 - rel_p50_ceil) if np.isfinite(rel_p50) else 5.0)
+        feasible = (acc30 >= acc_floor) and np.isfinite(rel_p50) and (rel_p50 <= rel_p50_ceil)
+        rec = {
+            "dwell_hops": cfg.dwell_hops,
+            "ten_hazard_thresh": cfg.ten_hazard_thresh,
+            "confirm_llr_thresh": cfg.confirm_llr_thresh,
+            "slow_confirm_llr_thresh": cfg.slow_confirm_llr_thresh,
+            "steady_acc_30s": acc30,
+            "debounced_events_per_hour": debfa,
+            "miss_rate": miss,
+            "p50_latency_sec": p50,
+            "rel_p50_sec": rel_p50,
+            "expected_switch_duration_sec": esd,
+            "feasible": feasible,
+            "objective": float(obj),
+        }
+        frontier.append(rec)
+        if feasible and (best_feas is None or obj < best_feas[0]):
+            best_feas = (obj, cfg, rec)
+        fb_score = viol * 100.0 + obj
+        if best_fallback is None or fb_score < best_fallback[0]:
+            best_fallback = (fb_score, cfg, rec)
+
+    chosen = best_feas if best_feas is not None else best_fallback
+    assert chosen is not None
+    return chosen[1], chosen[2], frontier

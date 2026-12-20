@@ -353,8 +353,9 @@ def run_exp06_regime(
     seeds: list[int],
     devices: list[str] | None = None,
     streams_per_gpu: int = 2,
-    eeg_epochs: int = 20,
+    eeg_epochs: int = 12,
     ten_epochs: int = 16,
+    max_folds: int | None = None,
 ) -> dict[str, Any]:
     """Run controlled one-factor-at-a-time EXP-06A-I switching ablation."""
     cal_path = ckpt_dir / "v3_calibration.json"
@@ -385,7 +386,8 @@ def run_exp06_regime(
         "06H_seq_llr_only",
         "06I_combined_ctrl",
     )
-    fold_results: list[dict[str, Any] | None] = [None] * len(splits)
+    run_count = len(splits) if max_folds is None else min(len(splits), max(1, int(max_folds)))
+    fold_results: list[dict[str, Any] | None] = [None] * run_count
 
     def _fold_job(fi: int, dev_str: str, stream_obj: Any) -> None:
         fold_id, _fname, tr_idx, va_idx, te_idx = splits[fi]
@@ -577,8 +579,8 @@ def run_exp06_regime(
             }
             s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{len(splits)} ({dev_str}) done ({time.perf_counter() - t_fold0:.1f}s)")
 
-    s80._log(f"[{regime_name.upper()}] Dispatching {len(splits)} folds across {len(slots)} slots on {devices}...")
-    s88._run_jobs_dynamic(len(splits), slots, _fold_job)
+    s80._log(f"[{regime_name.upper()}] Dispatching {run_count} folds across {len(slots)} slots on {devices}...")
+    s88._run_jobs_dynamic(run_count, slots, _fold_job)
 
     y_te_cat = np.concatenate([fr["y_te"] for fr in fold_results if fr is not None])
     s_te_cat = np.concatenate([fr["s_te"] for fr in fold_results if fr is not None])
@@ -645,6 +647,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seeds", type=str, default="42,100,2026")
     p.add_argument("--eeg-epochs", type=int, default=12)
     p.add_argument("--ten-epochs", type=int, default=16)
+    p.add_argument("--fast-gate", action="store_true", help="Run only Fold 0 (~3-4 min) before full sweep")
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "v3_exp06_switching")
     args = p.parse_args(argv)
 
@@ -683,13 +686,17 @@ def main(argv: list[str] | None = None) -> int:
     for rname in regimes:
         splits = s99._build_loto_splits(manifest) if rname == "loto" else s99._build_loso_splits(subjects, args.loso_group_size)
         cdir = s100.resolve_ckpt_dir(args.v3_ckpt_dir, rname, regimes)
+        if args.fast_gate:
+            s80._log(f"[{rname.upper()}] --fast-gate active: running Fold 0/{len(splits)} only (~3-4 min)...")
         s80._log(f"[{rname.upper()}] Running EXP-06A-I controlled switching ablation...")
         res = run_exp06_regime(
             regime_name=rname, splits=splits, eeg_win=eeg_win, aud_win=aud_win, ea640_win=ea_np[640],
             g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
             win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
             ckpt_dir=cdir, seeds=seeds, devices=devices, streams_per_gpu=2,
-            eeg_epochs=args.eeg_epochs, ten_epochs=args.ten_epochs,
+            eeg_epochs=(8 if args.fast_gate else args.eeg_epochs),
+            ten_epochs=(10 if args.fast_gate else args.ten_epochs),
+            max_folds=(1 if args.fast_gate else None),
         )
         report["regimes"][rname] = res
         es = res["eeg_steady_4w"]

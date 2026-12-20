@@ -129,6 +129,7 @@ def run_exp08_regime(
     eeg_epochs: int = 6,
     ten_epochs: int = 12,
     max_folds: int | None = None,
+    fast_gate: bool = False,
 ) -> dict[str, Any]:
     """Run EXP-08 Hazard-Aware Validation-Calibrated Product Controller evaluation."""
     cal_path = ckpt_dir / "v3_calibration.json"
@@ -257,6 +258,7 @@ def run_exp08_regime(
             f_te_sw = build_ten_features(te_b["p_sw"], ms_te_sw, te_b["gu_sw"], te_b["gv_sw"], te_b["ry_sw"], te_b["ig_sw"], te_b["iv_sw"])
 
             ten_mod = s104._train_ten_fold(f_tr, yd_tr, yh_tr, f_va, yd_va, yh_va, device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
+            s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{run_count} TEN trained ({time.perf_counter() - t_fold0:.1f}s)")
             with torch.no_grad():
                 o_va_st = ten_mod(torch.from_numpy(f_va[: len(va_b["y"])]).to(dev))
                 o_va_sw = ten_mod(torch.from_numpy(f_va[len(va_b["y"]) :]).to(dev))
@@ -274,6 +276,7 @@ def run_exp08_regime(
                 eeg_env_win, eeg_mb_win, aud_w_bkm, y_all, tr_idx, va_idx,
                 device=dev, epochs=dp_epochs, seed=seeds[0] + fold_id,
             )
+            s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{run_count} DualPath trained ({time.perf_counter() - t_fold0:.1f}s)")
             az_t = torch.from_numpy(np.deg2rad(np.asarray(s109.MAESTRO_SPEAKER_AZIMUTH_DEG, dtype=np.float32))).to(dev)
 
             def _infer_dp(
@@ -385,12 +388,15 @@ def run_exp08_regime(
                 _pack_ctrl(p_va_st_0, dp_va_st_0, kin_va_st, va_b["xv3_st"], vad_va_st, q_va_st, hz_va_st),
                 _pack_ctrl(p_va_sw_0, dp_va_sw_0, kin_va_sw, va_b["xv3_sw"], vad_va_sw, q_va_sw, hz_va_sw),
                 va_b["y"], va_b["y"], va_b["h_sw"], enable_ten_suspect=True,
+                fast_grid=fast_gate, max_val_trials=(240 if fast_gate else 400),
             )
             cfg_d, val_d_rec, pareto_d = calibrate_trigger_verify_pareto(
                 _pack_ctrl(p_va_st_hz, dp_va_st_hz, kin_va_st, va_b["xv3_st"], vad_va_st, q_va_st, hz_va_st),
                 _pack_ctrl(p_va_sw_hz, dp_va_sw_hz, kin_va_sw, va_b["xv3_sw"], vad_va_sw, q_va_sw, hz_va_sw),
                 va_b["y"], va_b["y"], va_b["h_sw"], enable_ten_suspect=True,
+                fast_grid=fast_gate, max_val_trials=(240 if fast_gate else 400),
             )
+            s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{run_count} Pareto cal done ({time.perf_counter() - t_fold0:.1f}s)")
 
             def _eval_arm(p_st_arr, p_sw_arr, dp_st_d, dp_sw_d, cfg: ProductControllerConfig | None, *, gaze_drop: bool = False):
                 gc_st = np.zeros_like(te_b["xv3_st"][:, :, 0, 16]) if gaze_drop else te_b["xv3_st"][:, :, 0, 16]
@@ -557,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             eeg_epochs=(2 if args.fast_gate else args.eeg_epochs),
             ten_epochs=(5 if args.fast_gate else args.ten_epochs),
             max_folds=(1 if args.fast_gate else None),
+            fast_gate=args.fast_gate,
         )
         report["regimes"][rname] = res
         print(f"\n=== EXP-08 HAZARD-AWARE CALIBRATED CONTROLLER [{rname.upper()}, fast_gate={args.fast_gate}] (zero_all={res['zero_all_max']:.1e}) ===")

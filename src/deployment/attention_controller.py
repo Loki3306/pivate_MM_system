@@ -1318,6 +1318,8 @@ def calibrate_trigger_verify_pareto(
     enable_ten_suspect: bool = True,
     acc_floor: float = 0.65,
     rel_p50_ceil: float = 4.0,
+    fast_grid: bool = False,
+    max_val_trials: int = 400,
 ) -> tuple[ProductControllerConfig, dict[str, Any], list[dict[str, Any]]]:
     """Constrained validation-only Pareto calibration for ``ProductControllerConfig``.
 
@@ -1325,22 +1327,29 @@ def calibrate_trigger_verify_pareto(
     ``steady_acc_30s >= acc_floor`` and ``rel_p50_sec <= rel_p50_ceil``, with graceful
     minimum-violation fallback if no candidate satisfies both constraints on a fold.
     """
+    n_val = int(len(y_st))
+    if max_val_trials > 0 and n_val > max_val_trials:
+        sub_idx = np.linspace(0, n_val - 1, int(max_val_trials), dtype=np.int64)
+        val_st = {k: v[sub_idx] for k, v in val_st.items()}
+        val_sw = {k: v[sub_idx] for k, v in val_sw.items()}
+        y_st = y_st[sub_idx]
+        y_post = y_post[sub_idx]
+        h_sw = h_sw[sub_idx]
+
+    llr_pairs = ((0.95, 1.30), (1.55, 2.00)) if fast_grid else ((0.95, 1.30), (1.25, 1.65), (1.60, 2.05))
     candidates: list[ProductControllerConfig] = []
-    for dwell in (5, 7, 9):
-        for ten_th in (0.35, 0.45, 0.58):
-            for c_llr in (0.95, 1.25, 1.65):
-                for s_llr in (1.20, 1.60, 2.05):
-                    if s_llr < c_llr:
-                        continue
-                    candidates.append(
-                        ProductControllerConfig(
-                            dwell_hops=dwell,
-                            ten_hazard_thresh=ten_th,
-                            confirm_llr_thresh=c_llr,
-                            slow_confirm_llr_thresh=s_llr,
-                            enable_ten_suspect=enable_ten_suspect,
-                        )
+    for dwell in (5, 8):
+        for ten_th in (0.35, 0.50):
+            for c_llr, s_llr in llr_pairs:
+                candidates.append(
+                    ProductControllerConfig(
+                        dwell_hops=dwell,
+                        ten_hazard_thresh=ten_th,
+                        confirm_llr_thresh=c_llr,
+                        slow_confirm_llr_thresh=s_llr,
+                        enable_ten_suspect=enable_ten_suspect,
                     )
+                )
 
     frontier: list[dict[str, Any]] = []
     best_feas: tuple[float, ProductControllerConfig, dict[str, Any]] | None = None

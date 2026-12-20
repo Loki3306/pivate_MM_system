@@ -258,3 +258,53 @@ def test_gru_hazard_damping_causality_and_neutrality() -> None:
         assert float((o_clean["aad_probs"][:, 10:] - o_pert["aad_probs"][:, 10:]).abs().max()) > 1e-3
 
 
+def test_probe_b_matched_parity_and_dropout_smoke(tmp_path) -> None:
+    import importlib
+    from src.models.v3_unified_multimodal import V3RichLatentUnifiedNet
+
+    s109 = importlib.import_module("scripts.109_product_multimodal_switch_eval")
+    rng = np.random.default_rng(321)
+    # 4 subjects x 3 trials x 5 overlapping windows = 60 windows
+    n_subj, n_tr_s, n_win_t = 4, 3, 5
+    n_win = n_subj * n_tr_s * n_win_t
+    eeg_env_win = rng.normal(0.0, 1.0, size=(n_win, 640, 6)).astype(np.float32)
+    eeg_mb_win = rng.normal(0.0, 1.0, size=(n_win, 640, 6, 4)).astype(np.float32)
+    aud_win = rng.normal(0.0, 1.0, size=(n_win, 640, 4, 8)).astype(np.float32)
+    win_feats_v3 = rng.normal(0.0, 0.5, size=(n_win, 20, 4, 26)).astype(np.float32)
+    win_feats_v3[:, :, :, 16] = 0.85
+    subjects = np.repeat(np.arange(1, n_subj + 1, dtype=np.int64), n_tr_s * n_win_t)
+    trial_ids = np.tile(np.repeat(np.arange(1, n_tr_s + 1, dtype=np.int64), n_win_t), n_subj)
+    y_all = np.tile(np.repeat(np.arange(n_tr_s, dtype=np.int64) % 4, n_win_t), n_subj)
+
+    tr_idx = np.where(subjects <= 2)[0]
+    va_idx = np.where(subjects == 3)[0]
+    te_idx = np.where(subjects == 4)[0]
+    splits = [(0, "fold0", tr_idx, va_idx, te_idx)]
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    m = V3RichLatentUnifiedNet()
+    torch.save(m.state_dict(), str(ckpt_dir / "v3_unified_s42_fold0.pt"))
+
+    res = s109.run_product_benchmark(
+        regime_name="loso",
+        splits=splits,
+        eeg_env_win=eeg_env_win,
+        eeg_mb_win=eeg_mb_win,
+        aud_win=aud_win,
+        win_feats_v3=win_feats_v3,
+        y_all=y_all,
+        subjects=subjects,
+        trial_ids=trial_ids,
+        ckpt_dir=ckpt_dir,
+        seeds=[42],
+        fast_gate=True,
+        dp_epochs=1,
+    )
+    assert res["zero_all_spread"] < 1e-6 and res["zero_all_fa"] == 0.0
+    for k in ("p0_frozen_v3_hmm", "p1_dualpath_eeg_hmm", "p2_dp_primary_v3_hmm", "p3_full_product_ctrl", "stress_emg_p3", "stress_gaze_dropout", "stress_casual_glance"):
+        assert k in res["arms"]
+        assert "subj_30s_min" in res["arms"][k]
+
+
+

@@ -107,44 +107,51 @@ def compute_prefix_causal_onsets(aud_bkmt: torch.Tensor) -> torch.Tensor:
 
 
 class _PrefixCausalTCN(nn.Module):
-    """Strictly prefix-causal 1D Dilated TCN using per-timestep LayerNorm (zero time-axis pooling)."""
+    """Strictly prefix-causal 1D Dilated TCN matching `DilatedEncoder` with per-timestep LayerNorm."""
 
     def __init__(
         self,
         in_channels: int,
         d_model: int = 16,
-        layers: int = 4,
+        layers: int = 5,
         kernel_size: int = 3,
+        spatial_filters: int | None = None,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
-        self.proj = nn.Conv1d(int(in_channels), int(d_model), kernel_size=1)
+        first_ch = int(spatial_filters) if spatial_filters is not None else int(in_channels)
+        self.proj = nn.Conv1d(int(in_channels), first_ch, kernel_size=1) if (spatial_filters is not None or int(in_channels) != int(d_model)) else nn.Identity()
         self.convs = nn.ModuleList()
         self.norms = nn.ModuleList()
         self.trims: list[int] = []
+        ch_in = first_ch if not isinstance(self.proj, nn.Identity) else int(in_channels)
         for i in range(int(layers)):
             dil = 2 ** i
             pad = dil * (int(kernel_size) - 1)
-            self.convs.append(nn.Conv1d(int(d_model), int(d_model), int(kernel_size), dilation=dil, padding=pad))
-            self.norms.append(nn.LayerNorm(int(d_model)))
+            self.convs.append(nn.Conv1d(ch_in, int(d_model), int(kernel_size), dilation=dil, padding=pad))
+            self.norms.append(nn.LayerNorm(int(d_model)) if i < int(layers) - 1 else nn.Identity())
             self.trims.append(pad)
+            ch_in = int(d_model)
         self.drop = nn.Dropout(float(dropout))
 
     def forward(self, x_btc: torch.Tensor) -> torch.Tensor:
-        x = self.proj(x_btc.transpose(1, 2).contiguous())  # (B, D, T)
+        x = self.proj(x_btc.transpose(1, 2).contiguous())  # (B, C, T)
         for i, (conv, norm, trim) in enumerate(zip(self.convs, self.norms, self.trims)):
             y = conv(x.contiguous())
             if trim > 0:
                 y = y[:, :, :-trim]
-            y = norm(y.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
+            if not isinstance(norm, nn.Identity):
+                y = norm(y.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
             if i < len(self.convs) - 1:
-                y = self.drop(F.gelu(y))
+                y = self.drop(F.relu(y))
+                if x.shape[1] == y.shape[1]:
+                    y = y + 0.5 * x
             x = y
         return x.transpose(1, 2).contiguous()
 
 
 class _CausalEEGExpertBranch(nn.Module):
-    """Strictly prefix-causal (`_PrefixCausalTCN`) EEG-Audio tracking expert."""
+    """Strictly prefix-causal (`_PrefixCausalTCN` + shared 1-band ERB encoder) EEG-Audio expert."""
 
     def __init__(
         self,
@@ -152,7 +159,7 @@ class _CausalEEGExpertBranch(nn.Module):
         n_eeg_ch: int = 6,
         audio_n_bands: int = 8,
         d_common: int = 16,
-        layers: int = 4,
+        layers: int = 5,
         n_segments: int = 5,
         dropout: float = 0.1,
     ) -> None:
@@ -164,29 +171,32 @@ class _CausalEEGExpertBranch(nn.Module):
             in_channels=int(n_eeg_ch),
             d_model=self.d_common,
             layers=int(layers),
+            spatial_filters=8,
             dropout=float(dropout),
         )
         self.eeg_proj = nn.Linear(self.d_common, self.d_common, bias=False)
 
+        # Shared 1-band causal encoder + learnable ERB band weights (matches GammatoneOnsetAADNet)
         self.aud_enc = _PrefixCausalTCN(
-            in_channels=self.audio_n_bands,
+            in_channels=1,
             d_model=self.d_common,
             layers=int(layers),
             dropout=float(dropout),
         )
+        self.band_logits = nn.Parameter(torch.zeros(self.audio_n_bands, dtype=torch.float32))
         self.head = SegmentedCouplingHead(self.d_common, n_segments=int(n_segments))
 
     def encode_eeg(self, eeg_btc: torch.Tensor) -> torch.Tensor:
-        # Bias-free projection + LayerNorm means exact zero EEG -> zero output when eeg == 0?
-        # Explicitly mask zero frames so EEG == 0 guarantees exact 0.0 neutrality
         z = self.eeg_proj(self.eeg_enc(eeg_btc))
         nonzero = (eeg_btc.abs().sum(dim=-1, keepdim=True) > 0).to(z.dtype)
         return z * nonzero
 
     def encode_audio(self, aud_bkmt: torch.Tensor) -> torch.Tensor:
         bsz, k_cand, m_bands, n_t = aud_bkmt.shape
-        z = self.aud_enc(aud_bkmt.permute(0, 1, 3, 2).contiguous().reshape(bsz * k_cand, n_t, m_bands))
-        return z.view(bsz, k_cand, n_t, self.d_common).contiguous()
+        x_flat = aud_bkmt.reshape(bsz * k_cand * m_bands, n_t, 1)
+        z_flat = self.aud_enc(x_flat).view(bsz, k_cand, m_bands, n_t, self.d_common)
+        w_band = torch.softmax(self.band_logits, dim=0).view(1, 1, m_bands, 1, 1)
+        return (z_flat * w_band).sum(dim=2).contiguous()
 
     def score_window(
         self,
@@ -299,6 +309,13 @@ class PrefixCausalMultiScaleEEGNet(nn.Module):
         win_valid_t = torch.tensor(win_valid_l, device=eeg_btc.device, dtype=torch.bool)  # (T_sel, H)
         seg_len = (ends_t - starts_t).clamp_min(1).to(torch.float64).view(1, 1, len(eval_hops), n_h, n_seg, 1)
 
+        # Short windows (<100 samples, i.e., 0.5s & 1.0s) use 1-segment full-window correlation (`head.w`)
+        # instead of shattering 32 samples into 6-sample fragments.
+        starts_1 = starts_t[:, :, :1]
+        ends_1 = ends_t[:, :, -1:]
+        win_len_1 = (ends_1 - starts_1).clamp_min(1).to(torch.float64).view(1, 1, len(eval_hops), n_h, 1, 1)
+        is_short_t = ((ends_1 - starts_1).squeeze(-1) < 100).view(1, len(eval_hops), n_h, 1)
+
         def _score_branch_vec(br: _CausalEEGExpertBranch, b_enc: torch.Tensor, a_enc: torch.Tensor) -> torch.Tensor:
             with torch.amp.autocast("cuda", enabled=False):
                 bf = b_enc.to(torch.float64)
@@ -309,22 +326,28 @@ class PrefixCausalMultiScaleEEGNet(nn.Module):
                 pa2 = F.pad((af * af).cumsum(dim=2), (0, 0, 1, 0))
                 pba = F.pad((bf.unsqueeze(1) * af).cumsum(dim=2), (0, 0, 1, 0))
 
-                sb = (pb[:, ends_t] - pb[:, starts_t]).unsqueeze(1)      # (B, 1, T_sel, H, S, D)
-                sb2 = (pb2[:, ends_t] - pb2[:, starts_t]).unsqueeze(1)
-                sa = pa[:, :, ends_t] - pa[:, :, starts_t]              # (B, K, T_sel, H, S, D)
-                sa2 = pa2[:, :, ends_t] - pa2[:, :, starts_t]
-                sba = pba[:, :, ends_t] - pba[:, :, starts_t]
+                def _corr_from_bounds(st_t: torch.Tensor, en_t: torch.Tensor, len_t: torch.Tensor) -> torch.Tensor:
+                    sb = (pb[:, en_t] - pb[:, st_t]).unsqueeze(1)
+                    sb2 = (pb2[:, en_t] - pb2[:, st_t]).unsqueeze(1)
+                    sa = pa[:, :, en_t] - pa[:, :, st_t]
+                    sa2 = pa2[:, :, en_t] - pa2[:, :, st_t]
+                    sba = pba[:, :, en_t] - pba[:, :, st_t]
+                    nb = (sb2 - (sb * sb) / len_t).clamp_min(0.0).sqrt()
+                    na = (sa2 - (sa * sa) / len_t).clamp_min(0.0).sqrt()
+                    cov = sba - (sb * sa) / len_t
+                    valid = (nb > br.head.norm_tol) & (na > br.head.norm_tol) & win_valid_t.view(1, 1, len(eval_hops), n_h, 1, 1)
+                    return torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
 
-                nb = (sb2 - (sb * sb) / seg_len).clamp_min(0.0).sqrt()
-                na = (sa2 - (sa * sa) / seg_len).clamp_min(0.0).sqrt()
-                cov = sba - (sb * sa) / seg_len
-                valid = (nb > br.head.norm_tol) & (na > br.head.norm_tol) & win_valid_t.view(1, 1, len(eval_hops), n_h, 1, 1)
-                corr = torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
+                corr_seg = _corr_from_bounds(starts_t, ends_t, seg_len)
+                corr_1 = _corr_from_bounds(starts_1, ends_1, win_len_1)
 
-            d_c = corr.shape[-1]
-            corr_flat = corr.permute(0, 2, 3, 1, 4, 5).reshape(bsz, len(eval_hops), n_h, k_cand, n_seg * d_c)
-            corr_flat = corr_flat.to(dtype=br.head.seg_w.weight.dtype)
-            sr = br.head.seg_w(corr_flat).squeeze(-1) * br.head.log_tau.exp()
+            d_c = corr_seg.shape[-1]
+            corr_flat_seg = corr_seg.permute(0, 2, 3, 1, 4, 5).reshape(bsz, len(eval_hops), n_h, k_cand, n_seg * d_c)
+            corr_flat_1 = corr_1.permute(0, 2, 3, 1, 4, 5).reshape(bsz, len(eval_hops), n_h, k_cand, d_c)
+            tau = br.head.log_tau.exp()
+            sr_seg = br.head.seg_w(corr_flat_seg.to(dtype=br.head.seg_w.weight.dtype)).squeeze(-1) * tau
+            sr_1 = br.head.w(corr_flat_1.to(dtype=br.head.w.weight.dtype)).squeeze(-1) * tau
+            sr = torch.where(is_short_t, sr_1, sr_seg)
             sr = sr - sr.mean(dim=-1, keepdim=True)
             return sr.permute(0, 1, 3, 2).contiguous()
 

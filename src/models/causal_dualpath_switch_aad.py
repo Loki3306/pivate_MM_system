@@ -428,32 +428,34 @@ def compute_within_trial_switch_infonce(
     temperature: float = 0.15,
 ) -> torch.Tensor:
     """Training-only within-trial contrastive loss separating pre- vs post-switch steady states."""
-    bsz = state_emb_btd.shape[0]
-    losses = []
-    tau = float(temperature)
-    for b in range(bsz):
-        steady = haz_seq_bt[b] < 0.5
-        if int(steady.sum().item()) < 4:
-            continue
-        emb = state_emb_btd[b, steady]  # (M, D)
-        lbl = y_seq_bt[b, steady]       # (M,)
-        if len(torch.unique(lbl)) < 2:
-            continue
-        sim = torch.matmul(emb, emb.T) / tau  # (M, M)
-        m = sim.shape[0]
-        eye = torch.eye(m, device=sim.device, dtype=torch.bool)
-        pos_mask = (lbl.unsqueeze(0) == lbl.unsqueeze(1)) & (~eye)
-        valid_rows = pos_mask.any(dim=1)
-        if not bool(valid_rows.any()):
-            continue
-        sim_masked = sim.masked_fill(eye, -1e9)
-        log_prob = sim_masked - torch.logsumexp(sim_masked, dim=1, keepdim=True)
-        pos_cnt = pos_mask.sum(dim=1).clamp_min(1)
-        row_loss = -(log_prob * pos_mask.to(log_prob.dtype)).sum(dim=1) / pos_cnt
-        losses.append(row_loss[valid_rows].mean())
-    if not losses:
-        return state_emb_btd.new_zeros(())
-    return torch.stack(losses).mean()
+    with torch.amp.autocast("cuda", enabled=False):
+        emb_all = state_emb_btd.float()
+        bsz = emb_all.shape[0]
+        losses = []
+        tau = float(temperature)
+        for b in range(bsz):
+            steady = haz_seq_bt[b] < 0.5
+            if int(steady.sum().item()) < 4:
+                continue
+            emb = emb_all[b, steady]  # (M, D)
+            lbl = y_seq_bt[b, steady]       # (M,)
+            if len(torch.unique(lbl)) < 2:
+                continue
+            sim = torch.matmul(emb, emb.T) / tau  # (M, M)
+            m = sim.shape[0]
+            eye = torch.eye(m, device=sim.device, dtype=torch.bool)
+            pos_mask = (lbl.unsqueeze(0) == lbl.unsqueeze(1)) & (~eye)
+            valid_rows = pos_mask.any(dim=1)
+            if not bool(valid_rows.any()):
+                continue
+            sim_masked = sim.masked_fill(eye, -1e9)
+            log_prob = sim_masked - torch.logsumexp(sim_masked, dim=1, keepdim=True)
+            pos_cnt = pos_mask.sum(dim=1).clamp_min(1)
+            row_loss = -(log_prob * pos_mask.to(log_prob.dtype)).sum(dim=1) / pos_cnt
+            losses.append(row_loss[valid_rows].mean())
+        if not losses:
+            return emb_all.new_zeros(())
+        return torch.stack(losses).mean()
 
 
 def compute_dualpath_mtl_loss(

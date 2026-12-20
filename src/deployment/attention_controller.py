@@ -816,22 +816,23 @@ def compute_event_switch_metrics(
 class ProductControllerConfig:
     """Configuration for ``ProductTriggerVerifyController``."""
 
-    kin_trigger_thresh: float = 0.28
+    kin_trigger_thresh: float = 0.45
     imu_trig_weight: float = 0.45
     eog_trig_weight: float = 0.55
     gaze_dropout_thresh: float = 0.25
     min_switch_vad: float = 0.15
     vad_prior_gain: float = 0.90
     turntaking_prior_gain: float = 0.65
-    covert_veto_margin: float = 0.12
+    covert_veto_margin: float = 0.15
     veto_min_sqi: float = 0.55
     veto_min_hops: int = 2
-    max_suspect_hops: int = 8
+    clean_eeg_veto_hops: int = 7
+    max_suspect_hops: int = 10
     sustain_confirm_hops: int = 4
-    confirm_llr_thresh: float = 1.65
+    confirm_llr_thresh: float = 1.75
     slow_confirm_llr_thresh: float = 2.60
     rho_llr: float = 0.85
-    dwell_hops: int = 4
+    dwell_hops: int = 6
     anchor_hops: int = 4
     max_uncertainty: float = 0.985
 
@@ -1022,16 +1023,23 @@ class ProductTriggerVerifyController:
             prop = int(self.proposed_candidate)
             self.suspect_hops += 1
             prop_kin_margin = float(kin_vec[prop] - kin_vec[cur])
-            prop_kin_active = prop_kin_margin >= 0.50 * self.cfg.kin_trigger_thresh
+            prop_kin_active = prop_kin_margin >= 0.45 * self.cfg.kin_trigger_thresh
 
-            # Covert-Attention Veto: clean EEG strongly favors current talker OR brief glance ended before confirmation
+            # Covert-Attention Veto:
+            # 1) Immediate veto if casual glance returned before cortical confirmation (`glance_dropped`)
+            # 2) Delayed cortical veto after `clean_eeg_veto_hops` (3.5s) if sustained gaze still clashes
+            #    with clean EEG tracking `current` (prevents killing genuine switches during 1-3s EEG lag).
+            glance_dropped = (
+                (not prop_kin_active)
+                and (self.suspect_hops >= self.cfg.veto_min_hops)
+                and (self.llr[prop] < 0.6 * self.cfg.confirm_llr_thresh)
+            )
             clean_eeg_veto = (
                 (sqi_val >= self.cfg.veto_min_sqi)
-                and (self.suspect_hops >= self.cfg.veto_min_hops)
+                and (self.suspect_hops >= self.cfg.clean_eeg_veto_hops)
                 and ((pe[cur] - pe[prop]) >= self.cfg.covert_veto_margin)
-                and (self.llr[prop] < 0.7 * self.cfg.confirm_llr_thresh)
+                and (self.llr[prop] < 0.8 * self.cfg.confirm_llr_thresh)
             )
-            glance_dropped = (not prop_kin_active) and (self.suspect_hops >= self.cfg.veto_min_hops) and (self.llr[prop] < 0.5 * self.cfg.confirm_llr_thresh)
             timed_out = self.suspect_hops > self.cfg.max_suspect_hops
             if clean_eeg_veto or glance_dropped or timed_out:
                 self.proposed_candidate = None

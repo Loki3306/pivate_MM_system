@@ -155,17 +155,30 @@ def test_product_trigger_verify_controller_behaviors() -> None:
     g_m = simulate_asymmetric_gain_trajectory(sel_arr, st_arr, susp_arr, y_post=np.array([1]), h_switch=np.array([2]), k_cand=4)
     assert g_m["new_target_gain_release_p50_sec"] <= 1.0
 
-    # 3. Covert-Attention Veto: brief glance while clean EEG keeps tracking speaker 0 -> VETOED
+    # 3a. Brief 1.0s glance (2 hops away, then gaze returns to speaker 0) -> immediate glance_dropped veto
     c_veto = ProductTriggerVerifyController(k_cand=4)
     for _ in range(6):
         c_veto.update(p0, eeg_probs=p0, sqi=0.90, gaze_scores=g0, gaze_conf=0.95, vad=vad_all)
     vetoed_seen = False
-    for _ in range(4):
-        rv = c_veto.update(p0, eeg_probs=p0, sqi=0.90, gaze_scores=g1, gaze_conf=0.95, vad=vad_all)
+    for hi in range(5):
+        g_cur = g1 if hi < 2 else g0
+        rv = c_veto.update(p0, eeg_probs=p0, sqi=0.90, gaze_scores=g_cur, gaze_conf=0.95, vad=vad_all)
         assert rv["selected"] == 0 and rv["change"] is False
         if rv["vetoed"]:
             vetoed_seen = True
     assert vetoed_seen is True
+
+    # 3b. Sustained covert disagreement (staring at g1 for 8 hops while clean EEG tracks p0) -> clean_eeg_veto
+    c_cov = ProductTriggerVerifyController(k_cand=4)
+    for _ in range(6):
+        c_cov.update(p0, eeg_probs=p0, sqi=0.90, gaze_scores=g0, gaze_conf=0.95, vad=vad_all)
+    cov_vetoed = False
+    for _ in range(8):
+        rv = c_cov.update(p0, eeg_probs=p0, sqi=0.90, gaze_scores=g1, gaze_conf=0.95, vad=vad_all)
+        assert rv["selected"] == 0 and rv["change"] is False
+        if rv["vetoed"]:
+            cov_vetoed = True
+    assert cov_vetoed is True
 
     # 4. Optical dropout -> EarEOG fallback triggers switch cleanly
     c_eog = ProductTriggerVerifyController(k_cand=4)

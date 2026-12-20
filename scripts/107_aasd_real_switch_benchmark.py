@@ -314,9 +314,12 @@ def _eval_real_switch_controller(
     return {"steady_2w": steady_acc, "switch_2w": sw_acc, "fa_per_hr": fa_hr, "p50_sec": p50, "miss_rate": miss_r}
 
 
-def _causal_channel_zscore_64hz(eeg_btc: np.ndarray, alpha: float = 0.05) -> np.ndarray:
-    """Strictly causal per-channel running z-score for high-channel-count EEG (avoids CxC rank deficiency)."""
-    x = np.asarray(eeg_btc, dtype=np.float64)
+def _preprocess_aasd_eeg_64hz(eeg_btc: np.ndarray, alpha: float = 0.05) -> np.ndarray:
+    """Apply 1-9 Hz cortical bandpass + CAR + causal per-channel z-score."""
+    sos_bp = sps.butter(2, [1.0, 9.0], btype="bandpass", fs=64.0, output="sos")
+    x = sps.sosfilt(sos_bp, np.asarray(eeg_btc, dtype=np.float64), axis=1)
+    # Common average reference across channels at each sample (strictly instantaneous)
+    x = x - np.mean(x, axis=2, keepdims=True)
     bsz, n_t, _ = x.shape
     out = np.zeros_like(x, dtype=np.float32)
     mu = np.mean(x[:, :32, :], axis=1, keepdims=True)
@@ -341,7 +344,7 @@ def run_aasd_benchmark(
     ten_epochs: int = 16,
     seed: int = 42,
 ) -> dict[str, Any]:
-    eeg = _causal_channel_zscore_64hz(pack["eeg"])
+    eeg = _preprocess_aasd_eeg_64hz(pack["eeg"])
     aud = pack["aud"]
     y_seq = pack["y_seq"]
     haz_seq = pack["haz_seq"]
@@ -390,9 +393,10 @@ def run_aasd_benchmark(
             train_h = (128, 320)
             best_vl, best_sd = float("inf"), {k: v.detach().cpu().clone() for k, v in ms_net.state_dict().items()}
 
-            for _ in range(int(eeg_epochs)):
+            for ep_i in range(int(eeg_epochs)):
                 ms_net.train()
                 perm = torch.randperm(etr.shape[0], generator=gen, device=dev)
+                tr_hits, tr_tot = 0, 0
                 for s0 in range(0, etr.shape[0], bs):
                     b = perm[s0 : s0 + bs]
                     opt.zero_grad(set_to_none=True)
@@ -400,6 +404,8 @@ def run_aasd_benchmark(
                         hs = ms_net.forward_all_hops(etr[b], atr[b], hops_to_eval=sel_hops, horizons_64hz=train_h)
                         yb = ytr[b][:, sel_hops].unsqueeze(-1).expand(-1, -1, hs.shape[3])
                         loss = F.cross_entropy(hs.float().permute(0, 1, 3, 2).reshape(-1, 2), yb.reshape(-1))
+                    tr_hits += int((hs.argmax(dim=2) == yb).sum().item())
+                    tr_tot += int(yb.numel())
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(ms_net.parameters(), 1.0)
@@ -410,6 +416,9 @@ def run_aasd_benchmark(
                     v_hs = ms_net.forward_all_hops(eva, ava, hops_to_eval=sel_hops, horizons_64hz=train_h)
                     yv = yva[:, sel_hops].unsqueeze(-1).expand(-1, -1, v_hs.shape[3])
                     vl = float(F.cross_entropy(v_hs.float().permute(0, 1, 3, 2).reshape(-1, 2), yv.reshape(-1)).item())
+                    va_acc = float((v_hs.argmax(dim=2) == yv).float().mean().item())
+                    if ep_i in (0, int(eeg_epochs) - 1):
+                        print(f"[AASD Fold {fi}] ep={ep_i+1}/{eeg_epochs} tr_acc={tr_hits/max(1,tr_tot):.4f} va_acc={va_acc:.4f} va_loss={vl:.4f}")
                     if vl < best_vl:
                         best_vl = vl
                         best_sd = {k: v.detach().cpu().clone() for k, v in ms_net.state_dict().items()}

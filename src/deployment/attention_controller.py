@@ -884,6 +884,8 @@ class ProductTriggerVerifyController:
         imu_turn_toward: np.ndarray | None = None,
         vad: np.ndarray | None = None,
         ear_eog_scores: np.ndarray | None = None,
+        ten_dest: np.ndarray | None = None,
+        ten_hazard: float | None = None,
     ) -> dict[str, Any]:
         """Process one 0.5 s hop causally and emit state, target, suspect, hazard, and veto flag."""
         ps = np.asarray(p_steady, dtype=np.float64)
@@ -1005,13 +1007,22 @@ class ProductTriggerVerifyController:
 
         kin_triggered = best_kin_margin >= self.cfg.kin_trigger_thresh
         kin_hazard = float(np.clip(best_kin_margin / max(1e-6, self.cfg.kin_trigger_thresh), 0.0, 1.0)) if kin_triggered else 0.0
+        ten_hz = float(np.clip(ten_hazard, 0.0, 1.0)) if (ten_hazard is not None and np.isfinite(ten_hazard)) else 0.0
+        comb_hazard = max(kin_hazard, ten_hz)
+        if ten_dest is not None:
+            qd = np.asarray(ten_dest, dtype=np.float64)
+            qd = np.clip(qd / max(float(qd.sum()), 1e-12), 1e-8, 1.0)
+            qd /= float(qd.sum())
+        else:
+            qd = None
 
         # Update sticky Bayesian HMM posterior alongside SQI-weighted LLR
-        h_eff = float(np.clip(self.cfg.base_hazard + self.cfg.hazard_gain * kin_hazard, self.cfg.base_hazard, 0.55))
+        h_eff = float(np.clip(self.cfg.base_hazard + self.cfg.hazard_gain * comb_hazard, self.cfg.base_hazard, 0.55))
         prior = (1.0 - h_eff) * self.post + (h_eff / max(1, self.k_cand - 1)) * (1.0 - self.post)
-        obs_blend = np.exp(
-            0.65 * np.log(ps) + 0.35 * max(0.15, sqi_val) * np.log(pe) + vad_log_prior + handoff_bonus
-        )
+        log_obs = 0.65 * np.log(ps) + 0.35 * max(0.15, sqi_val) * np.log(pe) + vad_log_prior + handoff_bonus
+        if qd is not None:
+            log_obs = log_obs + 0.45 * np.log(qd)
+        obs_blend = np.exp(log_obs)
         if vad_vec is not None and any_speech:
             obs_blend = np.where(vad_vec < self.cfg.min_switch_vad, obs_blend * 0.25, obs_blend)
         post_raw = prior * obs_blend
@@ -1030,6 +1041,8 @@ class ProductTriggerVerifyController:
             - handoff_bonus[cur]
             + 0.30 * np.maximum(0.0, kin_vec - kin_vec[cur])
         )
+        if qd is not None:
+            step_llr = step_llr + 0.45 * np.log(qd / qd[cur])
         if vad_vec is not None and any_speech:
             step_llr = np.where(vad_vec < self.cfg.min_switch_vad, step_llr - 1.5, step_llr)
         self.llr = np.clip(self.cfg.rho_llr * self.llr + step_llr, -3.0, 8.0)
@@ -1169,3 +1182,65 @@ class ProductTriggerVerifyController:
             "vetoed": False,
             "used_eog_fallback": not using_optical,
         }
+
+
+class CalibratedLogLinearFusion:
+    """Validation-calibrated log-linear fusion over M probability streams `(N, T, K)`."""
+
+    def __init__(self, n_streams: int) -> None:
+        self.n_streams = int(n_streams)
+        self.weights = np.full(self.n_streams, 1.0 / max(1, self.n_streams), dtype=np.float64)
+        self.inv_temp = 1.0
+
+    def fit(self, probs_list: list[np.ndarray], y_true: np.ndarray, *, steps: int = 120, lr: float = 0.08) -> "CalibratedLogLinearFusion":
+        """Fit simplex weights + inverse temperature on held-out validation subjects."""
+        if len(probs_list) != self.n_streams:
+            raise ValueError(f"Expected {self.n_streams} streams, got {len(probs_list)}")
+        logs = [np.log(np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1.0)) for p in probs_list]
+        lp_stack = np.stack(logs, axis=0)  # (M, N, T, K)
+        n_b, n_t, k_c = lp_stack.shape[1:]
+        y_exp = np.broadcast_to(np.asarray(y_true, dtype=np.int64)[:, None], (n_b, n_t)).reshape(-1)
+        lp_flat = lp_stack.reshape(self.n_streams, n_b * n_t, k_c)
+
+        u = np.zeros(self.n_streams, dtype=np.float64)
+        log_it = 0.0
+        m_u, v_u = np.zeros_like(u), np.zeros_like(u)
+        m_t, v_t = 0.0, 0.0
+        for step_i in range(1, int(steps) + 1):
+            eu = np.exp(u - np.max(u))
+            w = eu / np.sum(eu)
+            it = math.exp(float(np.clip(log_it, -2.0, 2.0)))
+            z = it * np.tensordot(w, lp_flat, axes=(0, 0))  # (N*T, K)
+            z = z - np.max(z, axis=-1, keepdims=True)
+            ez = np.exp(z)
+            pr = ez / np.maximum(np.sum(ez, axis=-1, keepdims=True), 1e-12)
+            diff = pr.copy()
+            diff[np.arange(len(y_exp)), y_exp] -= 1.0
+            diff /= float(len(y_exp))
+
+            g_w = it * np.einsum("nk,mnk->m", diff, lp_flat)
+            g_u = w * (g_w - float(np.sum(w * g_w)))
+            g_it = float(np.sum(diff * np.tensordot(w, lp_flat, axes=(0, 0)))) * it
+
+            b1, b2, eps = 0.9, 0.999, 1e-8
+            m_u = b1 * m_u + (1.0 - b1) * g_u
+            v_u = b2 * v_u + (1.0 - b2) * (g_u * g_u)
+            m_t = b1 * m_t + (1.0 - b1) * g_it
+            v_t = b2 * v_t + (1.0 - b2) * (g_it * g_it)
+            u -= lr * (m_u / (1.0 - b1 ** step_i)) / (np.sqrt(v_u / (1.0 - b2 ** step_i)) + eps)
+            log_it -= lr * (m_t / (1.0 - b1 ** step_i)) / (math.sqrt(v_t / (1.0 - b2 ** step_i)) + eps)
+
+        eu = np.exp(u - np.max(u))
+        self.weights = eu / np.sum(eu)
+        self.inv_temp = math.exp(float(np.clip(log_it, -2.0, 2.0)))
+        return self
+
+    def predict(self, probs_list: list[np.ndarray]) -> np.ndarray:
+        logs = [np.log(np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1.0)) for p in probs_list]
+        z = np.zeros_like(logs[0])
+        for w, lp in zip(self.weights, logs):
+            z = z + float(w) * lp
+        z = self.inv_temp * z
+        z = z - np.max(z, axis=-1, keepdims=True)
+        ez = np.exp(z)
+        return (ez / np.maximum(np.sum(ez, axis=-1, keepdims=True), 1e-12)).astype(np.float32)

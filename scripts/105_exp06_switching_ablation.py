@@ -295,7 +295,7 @@ def _build_crossfit_v3_cache(
     """Compute strictly out-of-sample (cross-fitted) steady & spliced V3 probabilities per held-out fold."""
     oof_by_fold: dict[int, dict[str, Any]] = {}
     for fold_id, _fname, _tr, _va, te_idx in splits:
-        x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
+        x_te_v3, y_te, s_te, t_te = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
         v3_models: list[V3RichLatentUnifiedNet] = []
         for sv in seeds:
             cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
@@ -324,6 +324,7 @@ def _build_crossfit_v3_cache(
             "te_idx": te_idx,
             "y": y_te,
             "s": s_te,
+            "t": t_te,
             "part": part,
             "h_sw": h_sw_t.numpy().astype(np.int64),
             "p_st": _infer(x_te_v3),
@@ -394,17 +395,17 @@ def run_exp06_regime(
         with stream_ctx:
             # Build split bundles using strictly cross-fitted V3 predictions from other folds (when >1 fold)
             def _load_crossfit_split(split_idx: np.ndarray, is_test: bool = False):
-                if len(splits) > 1 and not is_test:
-                    idx_set = set(split_idx.tolist())
-                    sub_folds = [fid for fid, *_ in splits if fid != fold_id and set(oof_v3[fid]["te_idx"].tolist()).issubset(idx_set)]
-                else:
-                    sub_folds = [fold_id] if is_test else [splits[0][0]]
+                split_trials = set(trial_ids[split_idx].tolist())
+                sub_folds = [fold_id] if (is_test or len(splits) == 1) else [fid for fid, *_ in splits if fid != fold_id]
                 e_st_l, a_st_l, gu_st_l, gv_st_l, ry_st_l, ig_st_l, iv_st_l = [], [], [], [], [], [], []
                 e_sw_l, a_sw_l, gu_sw_l, gv_sw_l, ry_sw_l, ig_sw_l, iv_sw_l = [], [], [], [], [], [], []
-                p_st_l, p_sw_l, y_l, s_l, part_l, h_l = [], [], [], [], [], []
+                p_st_l, p_sw_l, y_l, y_pre_l, s_l, h_l = [], [], [], [], [], []
                 e_wh30_l, e_wh10_l, e_sw_wh_l = [], [], []
                 for fid in sub_folds:
                     f_idx = oof_v3[fid]["te_idx"]
+                    keep_m = np.ones(len(oof_v3[fid]["t"]), dtype=bool) if (is_test or len(splits) == 1) else np.isin(oof_v3[fid]["t"], list(split_trials))
+                    if not np.any(keep_m):
+                        continue
                     e30, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, f_idx)
                     a30_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, f_idx)
                     a30 = np.ascontiguousarray(np.transpose(a30_tkm, (0, 2, 3, 1)))
@@ -420,18 +421,19 @@ def run_exp06_regime(
                     e30_wh, e10_wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, f_idx)
                     e_sw_wh = causal_whiten_batch_64hz(e_sw)
 
-                    e_st_l.append(e30); a_st_l.append(a30); gu_st_l.append(gu30); gv_st_l.append(gv30)
-                    ry_st_l.append(ry30); ig_st_l.append(ig30); iv_st_l.append(iv30)
-                    e_sw_l.append(e_sw); a_sw_l.append(make_raw_64hz_spliced_trials(a30[part], a30, h_sw, time_axis=3))
-                    gu_sw_l.append(make_raw_64hz_spliced_trials(gu30[part], gu30, h_sw))
-                    gv_sw_l.append(make_raw_64hz_spliced_trials(gv30[part], gv30, h_sw))
-                    ry_sw_l.append(make_raw_64hz_spliced_trials(ry30[part], ry30, h_sw))
-                    ig_sw_l.append(make_raw_64hz_spliced_trials(ig30[part], ig30, h_sw))
-                    iv_sw_l.append(make_raw_64hz_spliced_trials(iv30[part], iv30, h_sw))
-                    e_wh30_l.append(e30_wh); e_wh10_l.append(e10_wh); e_sw_wh_l.append(e_sw_wh)
-                    p_st_l.append(oof_v3[fid]["p_st"]); p_sw_l.append(oof_v3[fid]["p_sw"])
-                    y_l.append(oof_v3[fid]["y"]); s_l.append(oof_v3[fid]["s"])
-                    part_l.append(part); h_l.append(h_sw)
+                    e_st_l.append(e30[keep_m]); a_st_l.append(a30[keep_m]); gu_st_l.append(gu30[keep_m]); gv_st_l.append(gv30[keep_m])
+                    ry_st_l.append(ry30[keep_m]); ig_st_l.append(ig30[keep_m]); iv_st_l.append(iv30[keep_m])
+                    e_sw_l.append(e_sw[keep_m])
+                    a_sw_l.append(make_raw_64hz_spliced_trials(a30[part], a30, h_sw, time_axis=3)[keep_m])
+                    gu_sw_l.append(make_raw_64hz_spliced_trials(gu30[part], gu30, h_sw)[keep_m])
+                    gv_sw_l.append(make_raw_64hz_spliced_trials(gv30[part], gv30, h_sw)[keep_m])
+                    ry_sw_l.append(make_raw_64hz_spliced_trials(ry30[part], ry30, h_sw)[keep_m])
+                    ig_sw_l.append(make_raw_64hz_spliced_trials(ig30[part], ig30, h_sw)[keep_m])
+                    iv_sw_l.append(make_raw_64hz_spliced_trials(iv30[part], iv30, h_sw)[keep_m])
+                    e_wh30_l.append(e30_wh[keep_m]); e_wh10_l.append(e10_wh); e_sw_wh_l.append(e_sw_wh[keep_m])
+                    p_st_l.append(oof_v3[fid]["p_st"][keep_m]); p_sw_l.append(oof_v3[fid]["p_sw"][keep_m])
+                    y_l.append(oof_v3[fid]["y"][keep_m]); y_pre_l.append(oof_v3[fid]["y"][part][keep_m])
+                    s_l.append(oof_v3[fid]["s"][keep_m]); h_l.append(h_sw[keep_m])
                 return {
                     "e_st": np.concatenate(e_st_l), "a_st": np.concatenate(a_st_l),
                     "gu_st": np.concatenate(gu_st_l), "gv_st": np.concatenate(gv_st_l),
@@ -442,7 +444,7 @@ def run_exp06_regime(
                     "e_wh30": np.concatenate(e_wh30_l), "e_wh10": np.concatenate(e_wh10_l), "e_sw_wh": np.concatenate(e_sw_wh_l),
                     "p_st": np.concatenate(p_st_l), "p_sw": np.concatenate(p_sw_l),
                     "y": np.concatenate(y_l), "s": np.concatenate(s_l), "h_sw": np.concatenate(h_l),
-                    "y_pre": np.concatenate([y_l[k][part_l[k]] for k in range(len(y_l))]),
+                    "y_pre": np.concatenate(y_pre_l),
                 }
 
             tr_b = _load_crossfit_split(tr_idx, is_test=False)

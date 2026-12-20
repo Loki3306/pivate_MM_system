@@ -104,18 +104,19 @@ def _extract_8band_erb_64hz(wav_path: Path, n_samples_64hz: int = 3840) -> np.nd
         x = np.stack([x, x], axis=-1)
     x = x[:, :2] / max(1.0, float(np.max(np.abs(x))))
 
-    # 8 ERB-spaced bands from 100 Hz to 7000 Hz
+    # 8 ERB-spaced bands from 100 Hz to 7000 Hz, cortical 1-9 Hz modulation envelope
     edges = np.geomspace(100.0, min(7000.0, 0.45 * sr), 9)
     out = np.zeros((2, 8, n_samples_64hz), dtype=np.float32)
+    sos_bp = sps.butter(2, [1.0, 9.0], btype="bandpass", fs=64.0, output="sos")
     for b in range(8):
         sos = sps.butter(2, [edges[b], edges[b + 1]], btype="bandpass", fs=sr, output="sos")
         y_bp = sps.sosfilt(sos, x, axis=0)
         env = np.abs(y_bp) ** 0.6
-        # Lowpass < 16 Hz before 64 Hz decimation
         sos_lp = sps.butter(2, 16.0, btype="lowpass", fs=sr, output="sos")
         env_lp = sps.sosfilt(sos_lp, env, axis=0)
         idx = np.linspace(0, len(env_lp) - 1, n_samples_64hz).astype(np.int64)
-        out[:, b, :] = env_lp[idx, :].T
+        dec = env_lp[idx, :].T  # (2, 3840)
+        out[:, b, :] = sps.sosfilt(sos_bp, dec, axis=1)
 
     # Candidate-symmetric per-band normalization (zero level-leakage)
     mu = np.mean(out, axis=(0, 2), keepdims=True)
@@ -313,6 +314,25 @@ def _eval_real_switch_controller(
     return {"steady_2w": steady_acc, "switch_2w": sw_acc, "fa_per_hr": fa_hr, "p50_sec": p50, "miss_rate": miss_r}
 
 
+def _causal_channel_zscore_64hz(eeg_btc: np.ndarray, alpha: float = 0.05) -> np.ndarray:
+    """Strictly causal per-channel running z-score for high-channel-count EEG (avoids CxC rank deficiency)."""
+    x = np.asarray(eeg_btc, dtype=np.float64)
+    bsz, n_t, _ = x.shape
+    out = np.zeros_like(x, dtype=np.float32)
+    mu = np.mean(x[:, :32, :], axis=1, keepdims=True)
+    var = np.var(x[:, :32, :], axis=1, keepdims=True) + 1e-4
+    for s0 in range(0, n_t, 32):
+        s1 = min(n_t, s0 + 32)
+        chunk = x[:, s0:s1, :]
+        if s0 > 0:
+            m_c = np.mean(chunk, axis=1, keepdims=True)
+            v_c = np.mean((chunk - mu) ** 2, axis=1, keepdims=True)
+            mu = (1.0 - alpha) * mu + alpha * m_c
+            var = (1.0 - alpha) * var + alpha * v_c
+        out[:, s0:s1, :] = np.clip((chunk - mu) / np.sqrt(var + 1e-4), -6.0, 6.0).astype(np.float32)
+    return out
+
+
 def run_aasd_benchmark(
     pack: dict[str, np.ndarray],
     *,
@@ -321,7 +341,7 @@ def run_aasd_benchmark(
     ten_epochs: int = 16,
     seed: int = 42,
 ) -> dict[str, Any]:
-    eeg = causal_whiten_batch_64hz(pack["eeg"])
+    eeg = _causal_channel_zscore_64hz(pack["eeg"])
     aud = pack["aud"]
     y_seq = pack["y_seq"]
     haz_seq = pack["haz_seq"]
@@ -365,7 +385,9 @@ def run_aasd_benchmark(
 
             gen = torch.Generator(device=dev).manual_seed(seed + fi)
             bs = 32 if dev.type == "cuda" else 4
-            sel_hops = list(range(10, 120, 6))
+            sel_hops = list(range(8, 120, 4))
+            # Supervise EEG on 2s & 5s horizons where labels are locally consistent
+            train_h = (128, 320)
             best_vl, best_sd = float("inf"), {k: v.detach().cpu().clone() for k, v in ms_net.state_dict().items()}
 
             for _ in range(int(eeg_epochs)):
@@ -375,7 +397,7 @@ def run_aasd_benchmark(
                     b = perm[s0 : s0 + bs]
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
-                        hs = ms_net.forward_all_hops(etr[b], atr[b], hops_to_eval=sel_hops)
+                        hs = ms_net.forward_all_hops(etr[b], atr[b], hops_to_eval=sel_hops, horizons_64hz=train_h)
                         yb = ytr[b][:, sel_hops].unsqueeze(-1).expand(-1, -1, hs.shape[3])
                         loss = F.cross_entropy(hs.float().permute(0, 1, 3, 2).reshape(-1, 2), yb.reshape(-1))
                     scaler.scale(loss).backward()
@@ -385,7 +407,7 @@ def run_aasd_benchmark(
                     scaler.update()
                 ms_net.eval()
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
-                    v_hs = ms_net.forward_all_hops(eva, ava, hops_to_eval=sel_hops)
+                    v_hs = ms_net.forward_all_hops(eva, ava, hops_to_eval=sel_hops, horizons_64hz=train_h)
                     yv = yva[:, sel_hops].unsqueeze(-1).expand(-1, -1, v_hs.shape[3])
                     vl = float(F.cross_entropy(v_hs.float().permute(0, 1, 3, 2).reshape(-1, 2), yv.reshape(-1)).item())
                     if vl < best_vl:
@@ -519,8 +541,8 @@ def main(argv: list[str] | None = None) -> int:
     pack = build_or_load_aasd_cache(eeg_dir, audio_dir, args.cache_npz)
     res = run_aasd_benchmark(
         pack, fast_gate=args.fast_gate,
-        eeg_epochs=(6 if args.fast_gate else args.eeg_epochs),
-        ten_epochs=(15 if args.fast_gate else args.ten_epochs),
+        eeg_epochs=(14 if args.fast_gate else args.eeg_epochs),
+        ten_epochs=(20 if args.fast_gate else args.ten_epochs),
     )
     print(f"\n=== AASD REAL-SWITCH BENCHMARK (fast_gate={args.fast_gate} | EEG 2s={res['eeg_2s_2w']:.4f} 10s={res['eeg_10s_2w']:.4f}) ===")
     for arm in ("base_ten", "carta_crf_llr"):

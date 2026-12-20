@@ -196,7 +196,7 @@ def run_v3_5_regime(
             slots.append((d_str, None))
 
     run_count = len(splits) if max_folds is None else min(len(splits), max(1, int(max_folds)))
-    arm_names = ("arm0_v3_baseline", "arm1_causal_norm", "arm2_mod_gate", "arm3_distill_5scale")
+    arm_names = ("arm0_v3_baseline", "arm1_causal_norm", "arm2_distill_unified")
 
     # 1) Prepare per-fold trajectories & distilled 5-scale EEG in parallel across GPUs
     fold_data: list[dict[str, Any]] = [{} for _ in range(run_count)]
@@ -247,8 +247,7 @@ def run_v3_5_regime(
             "fold_id": fold_id, "y_tr": y_tr, "y_va": y_va, "y_te": y_te, "s_te": s_te,
             "arm0_v3_baseline": (x_tr, x_va, x_te, False),
             "arm1_causal_norm": (x_tr_n, x_va_n, x_te_n, False),
-            "arm2_mod_gate": (x_tr_n, x_va_n, x_te_n, True),
-            "arm3_distill_5scale": (x_tr_31, x_va_31, x_te_31, True),
+            "arm2_distill_unified": (x_tr_31, x_va_31, x_te_31, False),
         }
         s80._log(f"[{regime_name.upper()}] Prep+Distill Fold {fi + 1}/{run_count} ({d_str}) done ({time.perf_counter() - t0:.1f}s)")
 

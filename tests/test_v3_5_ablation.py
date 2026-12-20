@@ -80,7 +80,7 @@ def test_scripts_106_v3_5_end_to_end_smoke() -> None:
         seeds=[42], devices=["cpu"], v3_epochs=2, eeg_epochs=1, max_folds=1,
     )
     assert res["zero_all_max_spread"] < 1e-5
-    assert len(res["arms"]) == 4
+    assert len(res["arms"]) == 3
     for av in res["arms"].values():
         for k in ("hop_4w", "hop_2w", "acc_30s_4w", "acc_30s_2w", "ci95_lo", "ci95_hi"):
             assert k in av

@@ -453,45 +453,62 @@ def run_exp06_regime(
             va_b = _load_crossfit_split(va_idx, is_test=False)
             te_b = _load_crossfit_split(te_idx, is_test=True)
 
-            # 3 EEG models per fold: (1) unwhitened base, (2) 30s-whitened, (3) 30s-whitened + V2 distilled
+            # 3 EEG models per fold: parallelize across all GPUs when running --fast-gate (run_count == 1)
             bs_eeg = 128 if dev.type == "cuda" else 8
             aud_tr_w = np.ascontiguousarray(np.transpose(aud_win[tr_idx], (0, 2, 3, 1)))
             aud_va_w = np.ascontiguousarray(np.transpose(aud_win[va_idx], (0, 2, 3, 1)))
             _, eeg_tr_10wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, tr_idx)
             _, eeg_va_10wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, va_idx)
 
-            ms_base = s104._train_multiscale_eeg_fold(
-                eeg_win[tr_idx], aud_tr_w, y_all[tr_idx], eeg_win[va_idx], aud_va_w, y_all[va_idx],
-                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
-            )
-            ms_wh = s104._train_multiscale_eeg_fold(
-                eeg_tr_10wh, aud_tr_w, y_all[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
-                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
-            )
-            ms_dist = _train_distilled_multiscale_eeg(
-                eeg_tr_10wh, aud_tr_w, y_all[tr_idx], ea640_win[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
-                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
-            )
+            def _run_eeg_branch(kind: str, d_use: torch.device, st_use: Any) -> tuple[Any, ...]:
+                tb = time.perf_counter()
+                ctx = torch.cuda.stream(st_use) if (d_use.type == "cuda" and st_use is not None) else contextlib.nullcontext()
+                with ctx:
+                    if kind == "base":
+                        mod = s104._train_multiscale_eeg_fold(
+                            eeg_win[tr_idx], aud_tr_w, y_all[tr_idx], eeg_win[va_idx], aud_va_w, y_all[va_idx],
+                            device=d_use, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+                        )
+                        e_args = (tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+                    elif kind == "wh":
+                        mod = s104._train_multiscale_eeg_fold(
+                            eeg_tr_10wh, aud_tr_w, y_all[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
+                            device=d_use, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+                        )
+                        e_args = (tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"])
+                    else:
+                        mod = _train_distilled_multiscale_eeg(
+                            eeg_tr_10wh, aud_tr_w, y_all[tr_idx], ea640_win[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
+                            device=d_use, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+                        )
+                        e_args = (tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"])
+                    outs = (
+                        s104._infer_multiscale_eeg(mod, e_args[0], tr_b["a_st"], d_use),
+                        s104._infer_multiscale_eeg(mod, e_args[1], tr_b["a_sw"], d_use),
+                        s104._infer_multiscale_eeg(mod, e_args[2], va_b["a_st"], d_use),
+                        s104._infer_multiscale_eeg(mod, e_args[3], va_b["a_sw"], d_use),
+                        s104._infer_multiscale_eeg(mod, e_args[4], te_b["a_st"], d_use),
+                        s104._infer_multiscale_eeg(mod, e_args[5], te_b["a_sw"], d_use),
+                    )
+                    if d_use.type == "cuda" and st_use is not None:
+                        st_use.synchronize()
+                s80._log(f"[{regime_name.upper()}] Fold {fi + 1} EEG-{kind} ({d_use}) done ({time.perf_counter() - tb:.1f}s)")
+                return outs
 
-            def _infer_all(ms_mod, e_tr_s, e_tr_w, e_va_s, e_va_w, e_te_s, e_te_w):
-                return (
-                    s104._infer_multiscale_eeg(ms_mod, e_tr_s, tr_b["a_st"], dev),
-                    s104._infer_multiscale_eeg(ms_mod, e_tr_w, tr_b["a_sw"], dev),
-                    s104._infer_multiscale_eeg(ms_mod, e_va_s, va_b["a_st"], dev),
-                    s104._infer_multiscale_eeg(ms_mod, e_va_w, va_b["a_sw"], dev),
-                    s104._infer_multiscale_eeg(ms_mod, e_te_s, te_b["a_st"], dev),
-                    s104._infer_multiscale_eeg(ms_mod, e_te_w, te_b["a_sw"], dev),
-                )
+            eeg_packs: dict[str, tuple[Any, ...]] = {}
+            kinds = ("base", "wh", "dist")
+            if run_count == 1 and len(slots) > 1:
+                def _par_eeg(idx_k: int, d_s: str, st_s: Any) -> None:
+                    k_name = kinds[idx_k]
+                    eeg_packs[k_name] = _run_eeg_branch(k_name, torch.device(d_s), st_s)
+                s88._run_jobs_dynamic(len(kinds), slots, _par_eeg)
+            else:
+                for k_name in kinds:
+                    eeg_packs[k_name] = _run_eeg_branch(k_name, dev, stream_obj)
 
-            mb_tr_st, mb_tr_sw, mb_va_st, mb_va_sw, mb_te_st, mb_te_sw = _infer_all(
-                ms_base, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"]
-            )
-            mw_tr_st, mw_tr_sw, mw_va_st, mw_va_sw, mw_te_st, mw_te_sw = _infer_all(
-                ms_wh, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"]
-            )
-            md_tr_st, md_tr_sw, md_va_st, md_va_sw, md_te_st, md_te_sw = _infer_all(
-                ms_dist, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"]
-            )
+            mb_tr_st, mb_tr_sw, mb_va_st, mb_va_sw, mb_te_st, mb_te_sw = eeg_packs["base"]
+            mw_tr_st, mw_tr_sw, mw_va_st, mw_va_sw, mw_te_st, mw_te_sw = eeg_packs["wh"]
+            md_tr_st, md_tr_sw, md_va_st, md_va_sw, md_te_st, md_te_sw = eeg_packs["dist"]
 
             # Targets
             k_cand = te_b["p_st"].shape[-1]
@@ -694,8 +711,8 @@ def main(argv: list[str] | None = None) -> int:
             g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
             win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
             ckpt_dir=cdir, seeds=seeds, devices=devices, streams_per_gpu=2,
-            eeg_epochs=(8 if args.fast_gate else args.eeg_epochs),
-            ten_epochs=(10 if args.fast_gate else args.ten_epochs),
+            eeg_epochs=(4 if args.fast_gate else args.eeg_epochs),
+            ten_epochs=(8 if args.fast_gate else args.ten_epochs),
             max_folds=(1 if args.fast_gate else None),
         )
         report["regimes"][rname] = res

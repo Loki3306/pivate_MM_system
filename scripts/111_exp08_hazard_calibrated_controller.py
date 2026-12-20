@@ -51,10 +51,13 @@ from src.models.transition_evidence_net import (
     stitch_continuous_30s_trials,
 )
 from src.models.v3_unified_multimodal import (
+    _F_IDX,
+    _S_IDX,
     V3_EEG_FEAT_INDICES,
     V3RichLatentUnifiedNet,
     build_v3_hop_features_from_cache,
 )
+from src.preprocessing.candidate_relative_geometry import extract_headset_gaze_unit_vectors
 
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
 s88 = importlib.import_module("scripts.88_multilag_onset_aad")
@@ -505,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--v3-ckpt-dir", type=Path, required=True)
     ap.add_argument("--regime", choices=["loto", "loso", "both"], default="loso")
     ap.add_argument("--loso-group-size", type=int, default=4)
-    ap.add_argument("--seeds", type=str, default="42,1337,2026")
+    ap.add_argument("--seeds", type=str, default="42,100,2026")
     ap.add_argument("--dp-epochs", type=int, default=8)
     ap.add_argument("--eeg-epochs", type=int, default=6)
     ap.add_argument("--ten-epochs", type=int, default=12)
@@ -515,27 +518,27 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    with np.load(str(args.b2_npz)) as zb:
-        eeg_win = zb["eeg_win"].astype(np.float32)
-        aud_win = zb["aud_win"].astype(np.float32)
-        y_all = zb["y_all"].astype(np.int64)
-        subjects = zb["subjects"].astype(np.int64)
-        trial_ids = zb["trial_ids"].astype(np.int64)
+    with np.load(str(args.b2_npz), allow_pickle=True) as zb:
+        eeg_win = np.asarray(zb["eeg"], dtype=np.float32)
+        aud_raw = np.asarray(zb["audio" if "audio" in zb.files else "aud"], dtype=np.float32)
+        aud_win = np.ascontiguousarray(np.transpose(aud_raw, (0, 2, 1, 3)))
     with np.load(str(args.mh_oof)) as zm:
-        ea_np = {160: zm["ea_160"].astype(np.float32), 320: zm["ea_320"].astype(np.float32), 640: zm["ea_640"].astype(np.float32)}
+        ea_np = {128: zm["ea_128"].astype(np.float32), 320: zm["ea_320"].astype(np.float32), 640: zm["ea_640"].astype(np.float32)}
+    with np.load(str(args.oof_npz), allow_pickle=True) as zo:
+        y_all = np.asarray(zo["y_all"], dtype=np.int64)
+        subjects = np.asarray(zo["subjects"], dtype=np.int64)
+        trial_ids = np.asarray(zo["trial_ids"], dtype=np.int64)
     with np.load(str(args.imu_npz)) as zi:
         imu_s = zi["slow_v2" if "slow_v2" in zi.files else "slow"].astype(np.float32)
         imu_f = zi["fast_v2" if "fast_v2" in zi.files else "fast"].astype(np.float32)
         has_imu = zi["has_imu"].astype(bool)
     with np.load(str(args.gaze_npz)) as zg:
         seq_c = zg["seq_causal"].astype(np.float32)
-        g_unit_win = zg["g_unit"].astype(np.float32) if "g_unit" in zg.files else np.zeros((len(y_all), 640, 3), dtype=np.float32)
-        g_val_win = zg["g_val"].astype(bool) if "g_val" in zg.files else np.ones((len(y_all), 640), dtype=bool)
-    if "g_unit" not in zg.files:
-        g_unit_win[:, :, 2] = 1.0
 
-    ry_win = (imu_f[:, :, 2] * float(GYRO_SCALE_DPS)).astype(np.float32)
-    ig_yaw_win = (imu_s[:, :, 2] * float(GYRO_SCALE_DPS)).astype(np.float32)
+    g_unit_win, g_val_win = extract_headset_gaze_unit_vectors(seq_c)
+    ry_win = imu_s[:, :, _S_IDX["rel_yaw_rad"]].astype(np.float32)
+    ig_yaw_win = np.deg2rad(imu_f[:, :, _F_IDX["gz_corr_s"]] * float(GYRO_SCALE_DPS)).astype(np.float32)
+    iv_win = ((imu_s[:, :, _S_IDX["sample_valid"]] > 0.5) & has_imu[:, None]).astype(bool)
     win_feats_v3 = build_v3_hop_features_from_cache(ea_np, seq_c, imu_s, imu_f, has_imu, hop_samples=32, validate_linear_acc=False)
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
@@ -547,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         cdir = s100.resolve_ckpt_dir(args.v3_ckpt_dir, rname, regimes)
         res = run_exp08_regime(
             regime_name=rname, splits=splits, eeg_win=eeg_win, aud_win=aud_win,
-            g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=has_imu,
+            g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
             win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
             ckpt_dir=cdir, seeds=seeds,
             dp_epochs=(2 if args.fast_gate else args.dp_epochs),

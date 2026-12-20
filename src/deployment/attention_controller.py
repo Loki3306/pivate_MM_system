@@ -445,6 +445,10 @@ class DestinationAwareHMMController:
         min_hold_hops: int = 3,
         anchor_hops: int = 4,
         max_uncertainty: float = 0.985,
+        use_sprt: bool = False,
+        rho_llr: float = 0.85,
+        beta_q: float = 0.50,
+        sprt_thresh: float = 2.2,
     ) -> None:
         self.k_cand = int(k_cand)
         self.base_hazard = float(np.clip(base_hazard, 0.0, 0.99))
@@ -455,10 +459,15 @@ class DestinationAwareHMMController:
         self.min_hold_hops = max(0, int(min_hold_hops))
         self.anchor_hops = max(1, int(anchor_hops))
         self.max_uncertainty = float(max_uncertainty)
+        self.use_sprt = bool(use_sprt)
+        self.rho_llr = float(np.clip(rho_llr, 0.0, 0.999))
+        self.beta_q = float(max(0.0, beta_q))
+        self.sprt_thresh = float(max(0.1, sprt_thresh))
         self.reset()
 
     def reset(self) -> None:
         self.post = np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+        self.llr = np.zeros(self.k_cand, dtype=np.float64)
         self.state = TransitionState.UNCERTAIN
         self.current_candidate: int | None = None
         self.hop_count = 0
@@ -521,16 +530,41 @@ class DestinationAwareHMMController:
             return {"state": self.state.name, "selected": self.current_candidate, "change": changed}
 
         if cand != self.current_candidate:
-            if self.hops_since_switch >= self.min_hold_hops and (hz >= self.progress_threshold or self.post[cand] > self.post[self.current_candidate] + 0.08):
+            if self.use_sprt:
+                cur = self.current_candidate
+                step_llr = np.log(ps / ps[cur]) + self.beta_q * np.log(qd / qd[cur])
+                self.llr = np.clip(self.rho_llr * self.llr + step_llr, -4.0, 8.0)
+                self.llr[cur] = 0.0
+            if self.hops_since_switch >= self.min_hold_hops and (
+                hz >= self.progress_threshold
+                or self.post[cand] > self.post[self.current_candidate] + 0.08
+                or (self.use_sprt and self.llr[cand] >= self.sprt_thresh)
+            ):
                 self.current_candidate = cand
                 self.hops_since_switch = 0
+                self.llr[:] = 0.0
                 self.state = TransitionState.CONFIRMED
-                return {"state": self.state.name, "selected": self.current_candidate, "change": True}
+                return {"state": self.state.name, "selected": self.current_candidate, "suspect": cand, "change": True}
             self.state = TransitionState.IN_PROGRESS if hz >= self.progress_threshold else TransitionState.SUSPECTED
-            return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+            return {"state": self.state.name, "selected": self.current_candidate, "suspect": cand, "change": False}
+
+        if self.use_sprt:
+            cur = self.current_candidate
+            step_llr = np.log(ps / ps[cur]) + self.beta_q * np.log(qd / qd[cur])
+            self.llr = np.clip(self.rho_llr * self.llr + step_llr, -4.0, 8.0)
+            self.llr[cur] = 0.0
+            best_other = int(np.argmax(self.llr))
+            if best_other != cur and self.hops_since_switch >= self.min_hold_hops and self.llr[best_other] >= self.sprt_thresh:
+                self.current_candidate = best_other
+                self.hops_since_switch = 0
+                self.llr[:] = 0.0
+                self.state = TransitionState.CONFIRMED
+                return {"state": self.state.name, "selected": self.current_candidate, "suspect": best_other, "change": True}
+        else:
+            best_other = int(np.argmax(np.where(np.arange(self.k_cand) == self.current_candidate, -1.0, qd)))
 
         self.state = TransitionState.SUSPECTED if hz >= self.suspect_threshold else TransitionState.STEADY
-        return {"state": self.state.name, "selected": self.current_candidate, "change": False}
+        return {"state": self.state.name, "selected": self.current_candidate, "suspect": best_other, "change": False}
 
 
 def compute_normalized_entropy(probabilities: np.ndarray) -> float:
@@ -597,6 +631,65 @@ def simulate_gain_trajectory(
     return {
         "mean_max_channel_gain_step_db_per_hop": float(np.mean(max_steps)),
         "mean_abs_channel_gain_step_db_per_hop": float(np.mean(mean_steps)),
+    }
+
+
+def simulate_asymmetric_gain_trajectory(
+    selected: np.ndarray,
+    states: np.ndarray,
+    suspects: np.ndarray,
+    y_post: np.ndarray | None = None,
+    h_switch: np.ndarray | None = None,
+    k_cand: int = 4,
+    *,
+    lam_release: float = 0.65,
+    lam_suppress: float = 0.25,
+    target_db: float = 0.0,
+    suspect_release_db: float = -2.5,
+    suppress_db: float = -8.0,
+    max_step_db: float = 3.0,
+    hop_sec: float = 0.5,
+) -> dict[str, float]:
+    """Asymmetric dual-stage gain controller: fast suspect release, slow confirmed suppression."""
+    sel = np.asarray(selected, dtype=np.int64)
+    if sel.ndim != 2 or sel.shape[0] == 0 or sel.shape[1] == 0:
+        return {
+            "mean_max_channel_gain_step_db_per_hop": 0.0,
+            "time_to_release_p50_sec": float("nan"),
+            "release_miss_rate": 0.0,
+        }
+    max_steps: list[float] = []
+    rel_lats: list[float] = []
+    rel_misses = 0
+    for i in range(sel.shape[0]):
+        gains = np.zeros(int(k_cand), dtype=np.float64)
+        g_hist = np.zeros((sel.shape[1], int(k_cand)), dtype=np.float64)
+        for t in range(sel.shape[1]):
+            cur_s = int(sel[i, t])
+            st_name = str(states[i, t])
+            susp = int(suspects[i, t])
+            desired = np.full(int(k_cand), float(suppress_db), dtype=np.float64)
+            desired[cur_s] = float(target_db)
+            if st_name in ("SUSPECTED", "IN_PROGRESS") and 0 <= susp < int(k_cand) and susp != cur_s:
+                desired[susp] = float(suspect_release_db)
+            lam_vec = np.where(desired > gains, float(lam_release), float(lam_suppress))
+            delta = np.clip(lam_vec * (desired - gains), -float(max_step_db), float(max_step_db))
+            ng = np.clip(gains + delta, float(suppress_db), float(target_db))
+            max_steps.append(float(np.max(np.abs(ng - gains))))
+            gains = ng
+            g_hist[t] = ng
+        if y_post is not None and h_switch is not None:
+            h0 = int(h_switch[i])
+            yt = int(y_post[i])
+            hits = np.where(g_hist[h0:, yt] >= -3.0)[0]
+            if len(hits) > 0:
+                rel_lats.append(float(hits[0] + 1) * float(hop_sec))
+            else:
+                rel_misses += 1
+    return {
+        "mean_max_channel_gain_step_db_per_hop": float(np.mean(max_steps)),
+        "time_to_release_p50_sec": float(np.median(rel_lats)) if rel_lats else float("nan"),
+        "release_miss_rate": float(rel_misses / max(1, sel.shape[0])) if y_post is not None else 0.0,
     }
 
 

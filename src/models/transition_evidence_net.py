@@ -30,6 +30,7 @@ from src.preprocessing.candidate_relative_geometry import MAESTRO_SPEAKER_AZIMUT
 
 EEG_MULTISCALE_HORIZONS_64HZ: tuple[int, ...] = (32, 64, 128, 320, 640)  # 0.5s, 1s, 2s, 5s, 10s
 TEN_FEATURE_DIM: int = 16
+TEN_V2_FEATURE_DIM: int = 18
 
 
 def stitch_continuous_30s_trials(
@@ -446,6 +447,116 @@ def build_ten_features(
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
+def compute_prefix_causal_alpha_drop(
+    eeg_btc: np.ndarray,
+    *,
+    fs: float = 64.0,
+    hop_samples: int = 32,
+    win_samples: int = 64,
+    ema_alpha: float = 0.2,
+    alpha_band_hz: tuple[float, float] = (8.0, 12.0),
+) -> np.ndarray:
+    """Strictly prefix-causal `(B, T_hops)` 8-12 Hz alpha-power drop vs trailing EMA baseline.
+
+    Output at hop `h` (`t_end = (h + 1) * hop_samples`) depends ONLY on `eeg[:, :t_end, :]`.
+    Exact `EEG == 0 -> 0.0` neutrality holds.
+    """
+    x = np.asarray(eeg_btc, dtype=np.float32)
+    bsz, n_t, n_ch = x.shape
+    t_hops = n_t // int(hop_samples)
+    if bsz == 0 or t_hops == 0:
+        return np.zeros((bsz, t_hops), dtype=np.float32)
+
+    w_len = int(win_samples)
+    win_hann = np.hanning(w_len).astype(np.float32).reshape(1, 1, w_len, 1)
+    freqs = np.fft.rfftfreq(w_len, d=1.0 / float(fs))
+    band_mask = (freqs >= float(alpha_band_hz[0])) & (freqs <= float(alpha_band_hz[1]))
+    if not np.any(band_mask):
+        return np.zeros((bsz, t_hops), dtype=np.float32)
+
+    # Gather causal trailing windows for all hops in one vectorized tensor
+    wins = np.zeros((bsz, t_hops, w_len, n_ch), dtype=np.float32)
+    for h in range(t_hops):
+        t_end = (h + 1) * int(hop_samples)
+        s0 = max(0, t_end - w_len)
+        l_eff = t_end - s0
+        wins[:, h, w_len - l_eff :, :] = x[:, s0:t_end, :]
+
+    spec = np.fft.rfft(wins * win_hann, axis=2)
+    p_alpha = np.mean(np.abs(spec[:, :, band_mask, :]) ** 2, axis=(2, 3))  # (B, T_hops)
+    nonzero = np.max(np.abs(wins), axis=(2, 3)) > 1e-10
+
+    out = np.zeros((bsz, t_hops), dtype=np.float32)
+    ema = p_alpha[:, 0].copy()
+    a_ema = float(ema_alpha)
+    for h in range(t_hops):
+        ema = (1.0 - a_ema) * ema + a_ema * p_alpha[:, h]
+        ratio = np.log((p_alpha[:, h] + 1e-8) / (ema + 1e-8))
+        out[:, h] = np.where(nonzero[:, h], ratio, 0.0)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def build_ten_features_v2(
+    p_v3: np.ndarray,
+    eeg_mh_scores: np.ndarray,
+    gaze_dir_head: np.ndarray,
+    gaze_valid: np.ndarray,
+    imu_rel_yaw: np.ndarray,
+    imu_gyro_yaw: np.ndarray,
+    imu_valid: np.ndarray,
+    *,
+    eeg_btc: np.ndarray | None = None,
+    hop_samples: int = 32,
+    cand_az_deg: tuple[float, ...] = MAESTRO_SPEAKER_AZIMUTH_DEG,
+) -> np.ndarray:
+    """Build 18-dim TEN features: 16 base dims + `alpha_drop_db` + `short_long_kl`."""
+    base = build_ten_features(
+        p_v3, eeg_mh_scores, gaze_dir_head, gaze_valid, imu_rel_yaw, imu_gyro_yaw, imu_valid,
+        hop_samples=hop_samples, cand_az_deg=cand_az_deg,
+    )
+    bsz, t_hops, k_cand, _ = base.shape
+    if eeg_btc is not None:
+        alpha_drop = compute_prefix_causal_alpha_drop(eeg_btc, hop_samples=hop_samples)[:, :t_hops]
+        alpha_k = np.repeat(alpha_drop[:, :, None], k_cand, axis=-1)
+    else:
+        alpha_k = np.zeros((bsz, t_hops, k_cand), dtype=np.float32)
+
+    p_1s = np.clip(base[:, :, :, 5], 1e-6, 1.0)
+    p_10s = np.clip(base[:, :, :, 8], 1e-6, 1.0)
+    kl_1_10 = np.sum(p_1s * np.log(p_1s / p_10s), axis=-1, keepdims=True)
+    kl_k = np.repeat(kl_1_10, k_cand, axis=-1)
+    out = np.concatenate([base, alpha_k[..., None], kl_k[..., None]], axis=-1)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def build_three_phase_dest_targets(
+    y_pre: np.ndarray,
+    y_post: np.ndarray,
+    h_switch: np.ndarray,
+    *,
+    n_hops: int = 60,
+    k_cand: int = 4,
+    overlap_hops: int = 6,
+) -> np.ndarray:
+    """Build `(B, T, K)` 3-phase soft dual-encoding targets (Carta et al., PLOS Biology 2026)."""
+    bsz = len(y_pre)
+    soft = np.zeros((bsz, int(n_hops), int(k_cand)), dtype=np.float32)
+    ov = max(1, int(overlap_hops))
+    for i in range(bsz):
+        h0 = int(np.clip(int(h_switch[i]), 0, int(n_hops)))
+        yp0 = int(y_pre[i])
+        yp1 = int(y_post[i])
+        soft[i, :h0, yp0] = 1.0
+        h_end = min(int(n_hops), h0 + ov)
+        for t in range(h0, h_end):
+            alpha_t = float(t - h0 + 1) / float(ov + 1)
+            soft[i, t, yp0] += 1.0 - alpha_t
+            soft[i, t, yp1] += alpha_t
+        if h_end < int(n_hops):
+            soft[i, h_end:, yp1] = 1.0
+    return soft
+
+
 class TransitionEvidenceNet(nn.Module):
     """Candidate-equivariant causal TEN predicting `hazard_logit` and `dest_logits`."""
 
@@ -485,6 +596,8 @@ class TransitionEvidenceNet(nn.Module):
             nn.GELU(),
             nn.Linear(16, 1),
         )
+        # 2-state linear-chain CRF transition matrix over [STEADY=0, TRANSITION=1]
+        self.crf_trans = nn.Parameter(torch.tensor([[1.5, -1.5], [-0.5, 1.5]], dtype=torch.float32))
 
     def forward(self, x_bktd: torch.Tensor) -> dict[str, torch.Tensor]:
         bsz, t_hops, k_cand, _ = x_bktd.shape
@@ -528,3 +641,61 @@ def compute_ten_loss(
     steady_w = (1.0 - y_hazard_bt[:, 1:].float()).unsqueeze(-1)
     loss_temp = (dp.pow(2) * steady_w).mean()
     return float(lambda_dest) * loss_dest + float(lambda_hazard) * loss_haz + float(lambda_temporal) * loss_temp
+
+
+def compute_ten_crf_nll(
+    hazard_logit_bt: torch.Tensor,
+    y_hazard_bt: torch.Tensor,
+    crf_trans: torch.Tensor,
+) -> torch.Tensor:
+    """Exact 2-state linear-chain CRF negative log-likelihood over `[STEADY=0, TRANSITION=1]`."""
+    hl = hazard_logit_bt.float()
+    bsz, n_t = hl.shape
+    emit = torch.stack([-0.5 * hl, 0.5 * hl], dim=-1)  # (B, T, 2)
+    y_seq = (y_hazard_bt > 0.5).long()
+    trans = crf_trans.float()
+
+    # Gold sequence score
+    gold = torch.gather(emit, 2, y_seq.unsqueeze(-1)).squeeze(-1).sum(dim=1)
+    if n_t > 1:
+        gold = gold + trans[y_seq[:, :-1], y_seq[:, 1:]].sum(dim=1)
+
+    # Forward partition function log Z
+    alpha = emit[:, 0, :]  # (B, 2)
+    for t in range(1, n_t):
+        alpha = torch.logsumexp(alpha.unsqueeze(2) + trans.unsqueeze(0), dim=1) + emit[:, t, :]
+    log_z = torch.logsumexp(alpha, dim=-1)
+    return ((log_z - gold) / float(max(1, n_t))).mean()
+
+
+def compute_ten_loss_v2(
+    out: dict[str, torch.Tensor],
+    y_dest_soft_btk: torch.Tensor,
+    y_hazard_bt: torch.Tensor,
+    crf_trans: torch.Tensor,
+    *,
+    lambda_dest: float = 1.0,
+    lambda_hazard: float = 0.7,
+    lambda_crf: float = 0.5,
+    lambda_temporal: float = 0.25,
+    pos_weight: float = 4.0,
+) -> torch.Tensor:
+    """3-phase Carta dual-encoding + 2-state CRF TEN loss."""
+    dest_lg = out["dest_logits"].float()
+    log_probs = F.log_softmax(dest_lg, dim=-1)
+    loss_dest = -(y_dest_soft_btk.float() * log_probs).sum(dim=-1).mean()
+
+    haz_lg = out["hazard_logit"].float()
+    pw = haz_lg.new_tensor([float(pos_weight)])
+    loss_haz = F.binary_cross_entropy_with_logits(haz_lg, y_hazard_bt.float(), pos_weight=pw)
+    loss_crf = compute_ten_crf_nll(haz_lg, y_hazard_bt, crf_trans)
+
+    dp = out["dest_probs"][:, 1:] - out["dest_probs"][:, :-1]
+    steady_w = (1.0 - y_hazard_bt[:, 1:].float()).unsqueeze(-1)
+    loss_temp = (dp.pow(2) * steady_w).mean()
+    return (
+        float(lambda_dest) * loss_dest
+        + float(lambda_hazard) * loss_haz
+        + float(lambda_crf) * loss_crf
+        + float(lambda_temporal) * loss_temp
+    )

@@ -60,7 +60,13 @@ from src.models.causal_dualpath_switch_aad import (
     extract_causal_multiband_64hz,
 )
 from src.models.transition_evidence_net import make_raw_64hz_spliced_trials, stitch_continuous_30s_trials
-from src.models.v3_unified_multimodal import build_v3_hop_features_from_cache, V3RichLatentUnifiedNet
+from src.models.v3_unified_multimodal import (
+    V3_EEG_FEAT_INDICES,
+    V3_GAZE_FEAT_INDICES,
+    V3_GAZE_IMU_FEAT_INDICES,
+    V3RichLatentUnifiedNet,
+    build_v3_hop_features_from_cache,
+)
 from src.preprocessing.candidate_relative_geometry import MAESTRO_SPEAKER_AZIMUTH_DEG
 
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
@@ -335,8 +341,22 @@ def run_product_benchmark(
                         chunks.append(s101.softmax_np(lg, temp_t))
                 return np.concatenate(chunks, axis=0)
 
+            def _infer_v3_kin_probs(x_arr: np.ndarray) -> np.ndarray:
+                """Learned Gaze + 8-ch Head-IMU `rel_yaw` spatial posterior (`V3` with EEG=0)."""
+                x_kin = np.array(x_arr, copy=True)
+                x_kin[:, :, :, list(V3_EEG_FEAT_INDICES)] = 0.0
+                return _infer_v3_probs(x_kin)
+
+            def _kin_log_odds(p_kin: np.ndarray) -> np.ndarray:
+                lg = np.log(np.clip(p_kin, 1e-4, 1.0))
+                return (lg - np.mean(lg, axis=-1, keepdims=True)).astype(np.float32)
+
             p_v3_st = _infer_v3_probs(x_te_v3)
             p_v3_sw = _infer_v3_probs(x_te_sw)
+            p_kin_st = _infer_v3_kin_probs(x_te_v3)
+            p_kin_sw = _infer_v3_kin_probs(x_te_sw)
+            kin_sc_st = _kin_log_odds(p_kin_st)
+            kin_sc_sw = _kin_log_odds(p_kin_sw)
 
             # Train fast 6-ch DualPath EEG + EarEOG + SQI adapter on fold tr/va 10s windows
             aud_w_bkm = np.ascontiguousarray(np.transpose(aud_win, (0, 2, 3, 1)))
@@ -371,18 +391,19 @@ def run_product_benchmark(
                             acc[k].append(o[k].float().cpu().numpy())
                 return {k: np.concatenate(v, axis=0) for k, v in acc.items()}
 
-            def _adapt_dp_session(dp_out: dict[str, np.ndarray], x_v3_arr: np.ndarray, vad_arr: np.ndarray, ee_np: np.ndarray) -> tuple[np.ndarray, float, float]:
-                # Gaze-Anchored Self-Calibration (strictly causal, zero labels!):
-                # Anchor ONLY when Gaze aligned > 0.88 cleanly + low IMU turn + clean SQI + active VAD
-                g_cos = x_v3_arr[:, :, :, 6]
+            def _adapt_dp_session(dp_out: dict[str, np.ndarray], p_kin_arr: np.ndarray, x_v3_arr: np.ndarray, vad_arr: np.ndarray, ee_np: np.ndarray) -> tuple[np.ndarray, float, float]:
+                # Learned Gaze+Head-IMU Self-Calibration (strictly causal, zero labels!):
+                # Anchor ONLY when learned Gaze+IMU spatial posterior `p_kin` is confident + low turn + active VAD
                 g_cf = x_v3_arr[:, :, 0, 16]
                 imu_mag = np.max(np.abs(x_v3_arr[:, :, :, 20]), axis=-1)
-                k_g = np.argmax(g_cos, axis=-1)
-                g_top = np.take_along_axis(g_cos, k_g[:, :, None], axis=-1)[:, :, 0]
+                k_g = np.argmax(p_kin_arr, axis=-1)
+                p_sorted = np.sort(p_kin_arr, axis=-1)
+                p_top = p_sorted[:, :, -1]
+                p_marg = p_sorted[:, :, -1] - p_sorted[:, :, -2]
                 v_top = np.take_along_axis(vad_arr, k_g[:, :, None], axis=-1)[:, :, 0]
-                anchor_ok = (g_cf >= 0.80) & (g_top >= 0.88) & (imu_mag < 0.25) & (v_top >= 0.45)
+                anchor_ok = (g_cf >= 0.70) & (p_top >= 0.44) & (p_marg >= 0.14) & (imu_mag < 0.25) & (v_top >= 0.40)
                 az_anch = np.sin(az_rad_np[k_g]).astype(np.float32)
-                w_anch = anchor_ok.astype(np.float32)
+                w_anch = (anchor_ok.astype(np.float32)) * np.clip((p_top - 0.25) / 0.50, 0.2, 1.0).astype(np.float32)
                 anch_frac = float(np.mean(anchor_ok))
                 anch_acc = float(np.mean(k_g[anchor_ok] == y_te[:, None].repeat(k_g.shape[1], axis=1)[anchor_ok])) if np.any(anchor_ok) else 0.0
 
@@ -392,6 +413,7 @@ def run_product_benchmark(
                     sl_s, _ = run_causal_dipole_adaptation_session(
                         dp_out["d_lr"][idx], az_rad_np, pop_weight=w_pop,
                         sqi_nt=dp_out["sqi_hop"][idx], anchor_az_nt=az_anch[idx], anchor_weight_nt=w_anch[idx],
+                        prior_precision=12.0,
                     )
                     s_lat_cal[idx] = sl_s
 
@@ -414,37 +436,37 @@ def run_product_benchmark(
             dp_st = _infer_dp(e_env_te, e_mb_te, aud_te)
             dp_st_8_29 = _infer_dp(e_env_te, e_mb_te, aud_te, band_mask_np=np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32))
             dp_sw_pass1 = _infer_dp(e_env_sw, e_mb_sw, aud_sw)
-            # Trigger hazard flush on kinematic switch OR neural hazard (1-hop lagged, strictly causal)
-            kin_trig_sw = np.clip((np.max(x_te_sw[:, :, :, 6], axis=-1) - np.min(x_te_sw[:, :, :, 6], axis=-1) - 0.5) * 0.8, 0.0, 1.0)
-            haz_trig_sw = np.maximum(dp_sw_pass1["hazard_prob"], kin_trig_sw)
+            # Trigger hazard flush on learned Gaze+IMU posterior shift OR neural hazard (1-hop lagged, strictly causal)
+            p_kin_prev = np.concatenate([p_kin_sw[:, :1, :], p_kin_sw[:, :-1, :]], axis=1)
+            kin_tv_sw = np.clip(0.5 * np.sum(np.abs(p_kin_sw - p_kin_prev), axis=-1) * 2.0, 0.0, 1.0)
+            haz_trig_sw = np.maximum(dp_sw_pass1["hazard_prob"], kin_tv_sw)
             haz_trig_sw = np.concatenate([np.zeros_like(haz_trig_sw[:, :1]), haz_trig_sw[:, :-1]], axis=1).astype(np.float32)
-            dp_sw = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.80)
+            dp_sw = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75)
 
-            p_dp_st_cal, anch_frac, anch_acc = _adapt_dp_session(dp_st, x_te_v3, vad_st, e_env_te)
-            p_dp_st_8_29, _, _ = _adapt_dp_session(dp_st_8_29, x_te_v3, vad_st, e_env_te)
-            p_dp_sw_cal, _, _ = _adapt_dp_session(dp_sw, x_te_sw, vad_sw, e_env_sw)
+            p_dp_st_cal, anch_frac, anch_acc = _adapt_dp_session(dp_st, p_kin_st, x_te_v3, vad_st, e_env_te)
+            p_dp_st_8_29, _, _ = _adapt_dp_session(dp_st_8_29, p_kin_st, x_te_v3, vad_st, e_env_te)
+            p_dp_sw_cal, _, _ = _adapt_dp_session(dp_sw, p_kin_sw, x_te_sw, vad_sw, e_env_sw)
 
             def _vote_30s_acc(p_arr: np.ndarray) -> float:
                 preds = p_arr.argmax(axis=-1)
                 return float(np.mean([np.bincount(preds[i], minlength=4).argmax() == int(y_te[i]) for i in range(len(y_te))]))
 
             s80._log(
-                f"[ProbeB Diag Fold {fold_id}] Raw 30s 4w: V3={_vote_30s_acc(p_v3_st):.3f} | "
+                f"[ProbeB Diag Fold {fold_id}] Raw 30s 4w: V3={_vote_30s_acc(p_v3_st):.3f} | V3_Kin={_vote_30s_acc(p_kin_st):.3f} | "
                 f"DP_uncal={_vote_30s_acc(dp_st['aad_probs']):.3f} | DP_cal_all4={_vote_30s_acc(p_dp_st_cal):.3f} | "
-                f"DP_cal_8_29Hz={_vote_30s_acc(p_dp_st_8_29):.3f} | GazeAnch={100*anch_frac:.1f}% (align={100*anch_acc:.1f}%)"
+                f"DP_cal_8_29Hz={_vote_30s_acc(p_dp_st_8_29):.3f} | KinAnch={100*anch_frac:.1f}% (align={100*anch_acc:.1f}%)"
             )
 
-            # Log-odds fusion of calibrated DualPath EEG + Frozen V3
-            def _fuse(p_v: np.ndarray, p_d: np.ndarray, beta: float = 0.25) -> np.ndarray:
-                lg = np.log(np.clip(p_v, 1e-6, 1.0)) + beta * np.log(np.clip(p_d, 1e-6, 1.0))
+            # DP-Primary log-odds fusion: 1.0 * DualPath EEG + beta_v3 * Frozen V3
+            def _fuse_dp_primary(p_dp: np.ndarray, p_v: np.ndarray, beta_v3: float = 0.30) -> np.ndarray:
+                lg = np.log(np.clip(p_dp, 1e-6, 1.0)) + beta_v3 * np.log(np.clip(p_v, 1e-6, 1.0))
                 return s101.softmax_np(lg, 1.0)
 
-            p_comb_st = _fuse(p_v3_st, p_dp_st_cal, 0.25)
-            p_comb_sw = _fuse(p_v3_sw, p_dp_sw_cal, 0.25)
+            p_comb_st = _fuse_dp_primary(p_dp_st_cal, p_v3_st, 0.30)
+            p_comb_sw = _fuse_dp_primary(p_dp_sw_cal, p_v3_sw, 0.30)
 
             arms: dict[str, dict[str, float]] = {}
 
-            # 1. p0_frozen_v3_hmm
             def _roll_dest_hmm(ps: np.ndarray, hz: np.ndarray):
                 pr = np.zeros(ps.shape[:2], dtype=np.int64)
                 st = np.empty(ps.shape[:2], dtype=object)
@@ -456,37 +478,35 @@ def run_product_benchmark(
                         pr[bi, ti], st[bi, ti], su[bi, ti] = int(r["selected"]), r["state"], int(r.get("suspect", r["selected"]))
                 return pr, st, su
 
+            # 1. p0_frozen_v3_hmm (Old V3 + HMM baseline)
             p0_st, p0_st_s, p0_st_su = _roll_dest_hmm(p_v3_st, dp_st["hazard_prob"])
             p0_sw, p0_sw_s, p0_sw_su = _roll_dest_hmm(p_v3_sw, dp_sw_pass1["hazard_prob"])
             arms["p0_frozen_v3_hmm"] = _summarize_product_arm(p0_st, p0_st_s, p0_st_su, p0_sw, p0_sw_s, p0_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
-            # 2. p1_v3_trigger_verify (V3 + ProductTriggerVerifyController)
-            p1_st, p1_st_s, p1_st_su, _ = _roll_product_controller(
-                p_v3_st, eeg_probs=p_v3_st, sqi_hop=np.ones_like(dp_st["sqi_hop"]),
-                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
-                imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=np.zeros_like(dp_st["ear_eog_cue"]),
-            )
-            p1_sw, p1_sw_s, p1_sw_su, _ = _roll_product_controller(
-                p_v3_sw, eeg_probs=p_v3_sw, sqi_hop=np.ones_like(dp_sw["sqi_hop"]),
-                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
-                imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=np.zeros_like(dp_sw["ear_eog_cue"]),
-            )
-            arms["p1_v3_trigger_verify"] = _summarize_product_arm(p1_st, p1_st_s, p1_st_su, p1_sw, p1_sw_s, p1_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            # 2. p1_dualpath_eeg_hmm (New 6-ch DualPath EEG alone + HMM — zero gaze/IMU!)
+            p1_st, p1_st_s, p1_st_su = _roll_dest_hmm(dp_st["aad_probs"], dp_st["hazard_prob"])
+            p1_sw, p1_sw_s, p1_sw_su = _roll_dest_hmm(dp_sw["aad_probs"], dp_sw["hazard_prob"])
+            arms["p1_dualpath_eeg_hmm"] = _summarize_product_arm(p1_st, p1_st_s, p1_st_su, p1_sw, p1_sw_s, p1_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
-            # 3. p2_full_product_adapted (+ Gaze-Anchored Spatial Adapter + SQI + Hazard Flush + EarEOG)
-            p2_st, p2_st_s, p2_st_su, _ = _roll_product_controller(
+            # 3. p2_dp_primary_v3_hmm (Kin-Anchored DualPath 1.0 + V3 0.30 + HMM)
+            p2h_st, p2h_st_s, p2h_st_su = _roll_dest_hmm(p_comb_st, dp_st["hazard_prob"])
+            p2h_sw, p2h_sw_s, p2h_sw_su = _roll_dest_hmm(p_comb_sw, dp_sw["hazard_prob"])
+            arms["p2_dp_primary_v3_hmm"] = _summarize_product_arm(p2h_st, p2h_st_s, p2h_st_su, p2h_sw, p2h_sw_s, p2h_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 4. p3_full_product_ctrl (+ TriggerVerifyController with learned V3_Kin + SQI + VAD + EarEOG + Covert Veto)
+            p3_st, p3_st_s, p3_st_su, _ = _roll_product_controller(
                 p_comb_st, eeg_probs=p_dp_st_cal, sqi_hop=dp_st["sqi_hop"],
-                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
+                gaze_scores=kin_sc_st, gaze_conf=x_te_v3[:, :, 0, 16],
                 imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=dp_st["ear_eog_cue"],
             )
-            p2_sw, p2_sw_s, p2_sw_su, _ = _roll_product_controller(
+            p3_sw, p3_sw_s, p3_sw_su, _ = _roll_product_controller(
                 p_comb_sw, eeg_probs=p_dp_sw_cal, sqi_hop=dp_sw["sqi_hop"],
-                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
+                gaze_scores=kin_sc_sw, gaze_conf=x_te_sw[:, :, 0, 16],
                 imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_sw["ear_eog_cue"],
             )
-            arms["p2_full_product_adapted"] = _summarize_product_arm(p2_st, p2_st_s, p2_st_su, p2_sw, p2_sw_s, p2_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            arms["p3_full_product_ctrl"] = _summarize_product_arm(p3_st, p3_st_s, p3_st_su, p3_sw, p3_sw_s, p3_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
-            # 4. Stress A: EMG Burst Injection (25% hops corrupted with 13-29 Hz jaw/motion bursts)
+            # 5. Stress A: EMG Burst Injection (25% hops corrupted with 13-29 Hz jaw/motion bursts)
             rng_s = np.random.default_rng(700 + fold_id)
             emg_mask_st = rng_s.random((len(e_env_te), 60)) < 0.25
             emg_mask_sw = rng_s.random((len(e_env_sw), 60)) < 0.25
@@ -500,48 +520,52 @@ def run_product_benchmark(
                             arr_m[bi, s0:s1, :, 3] += rng_s.normal(0.0, 4.5, size=(32, 6)).astype(np.float32)
                             arr_e[bi, s0:s1, :] += rng_s.normal(0.0, 3.0, size=(32, 6)).astype(np.float32)
             dp_emg_st = _infer_dp(e_env_emg_st, e_mb_emg_st, aud_te)
-            dp_emg_sw = _infer_dp(e_env_emg_sw, e_mb_emg_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.80)
-            p_emg_st = _fuse(p_v3_st, dp_emg_st["aad_probs"], 0.25)
-            p_emg_sw = _fuse(p_v3_sw, dp_emg_sw["aad_probs"], 0.25)
+            dp_emg_sw = _infer_dp(e_env_emg_sw, e_mb_emg_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75)
+            p_emg_st = _fuse_dp_primary(dp_emg_st["aad_probs"], p_v3_st, 0.30)
+            p_emg_sw = _fuse_dp_primary(dp_emg_sw["aad_probs"], p_v3_sw, 0.30)
             pe_st, pe_st_s, pe_st_su, _ = _roll_product_controller(
                 p_emg_st, eeg_probs=dp_emg_st["aad_probs"], sqi_hop=dp_emg_st["sqi_hop"],
-                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
+                gaze_scores=kin_sc_st, gaze_conf=x_te_v3[:, :, 0, 16],
                 imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=dp_emg_st["ear_eog_cue"],
             )
             pe_sw, pe_sw_s, pe_sw_su, _ = _roll_product_controller(
                 p_emg_sw, eeg_probs=dp_emg_sw["aad_probs"], sqi_hop=dp_emg_sw["sqi_hop"],
-                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
+                gaze_scores=kin_sc_sw, gaze_conf=x_te_sw[:, :, 0, 16],
                 imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_emg_sw["ear_eog_cue"],
             )
-            arms["stress_emg_p2"] = _summarize_product_arm(pe_st, pe_st_s, pe_st_su, pe_sw, pe_sw_s, pe_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            arms["stress_emg_p3"] = _summarize_product_arm(pe_st, pe_st_s, pe_st_su, pe_sw, pe_sw_s, pe_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
-            # 5. Stress B: Optical Gaze Dropout (zero gaze_conf for 5s post-switch) -> EarEOG + IMU + EEG fallback
+            # 6. Stress B: True Optical Gaze Dropout (zero ALL gaze channels for 5s post-switch) -> EarEOG + IMU + EEG fallback
+            g_drop_idx = sorted(set(V3_GAZE_FEAT_INDICES) | set(V3_GAZE_IMU_FEAT_INDICES))
+            x_sw_gdrop = x_te_sw.copy()
             g_conf_drop = x_te_sw[:, :, 0, 16].copy()
-            g_sc_drop = x_te_sw[:, :, :, 6].copy()
             for bi in range(len(h_sw)):
                 h0 = int(h_sw[bi])
+                x_sw_gdrop[bi, h0 : min(60, h0 + 10), :, g_drop_idx] = 0.0
                 g_conf_drop[bi, h0 : min(60, h0 + 10)] = 0.0
-                g_sc_drop[bi, h0 : min(60, h0 + 10), :] = 0.0
+            p_v3_sw_gd = _infer_v3_probs(x_sw_gdrop)
+            kin_sc_sw_gd = _kin_log_odds(_infer_v3_kin_probs(x_sw_gdrop))
+            p_comb_sw_gd = _fuse_dp_primary(p_dp_sw_cal, p_v3_sw_gd, 0.30)
             pgd_sw, pgd_sw_s, pgd_sw_su, _ = _roll_product_controller(
-                p_comb_sw, eeg_probs=p_dp_sw_cal, sqi_hop=dp_sw["sqi_hop"],
-                gaze_scores=g_sc_drop, gaze_conf=g_conf_drop,
+                p_comb_sw_gd, eeg_probs=p_dp_sw_cal, sqi_hop=dp_sw["sqi_hop"],
+                gaze_scores=kin_sc_sw_gd, gaze_conf=g_conf_drop,
                 imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_sw["ear_eog_cue"],
             )
-            arms["stress_gaze_dropout"] = _summarize_product_arm(p2_st, p2_st_s, p2_st_su, pgd_sw, pgd_sw_s, pgd_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            arms["stress_gaze_dropout"] = _summarize_product_arm(p3_st, p3_st_s, p3_st_su, pgd_sw, pgd_sw_s, pgd_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
-            # 6. Stress C: Casual 1.0s distractor glance injected into REAL steady gaze -> Covert Veto test
-            g_glance = x_te_v3[:, :, :, 6].copy()
+            # 7. Stress C: Casual 1.0s distractor glance injected into kin_sc_st -> Covert Veto test
+            kin_glance = kin_sc_st.copy()
             g_c_gl = np.maximum(x_te_v3[:, :, 0, 16], 0.85)
             for bi in range(len(y_te)):
                 alt = (int(y_te[bi]) + 1) % 4
-                g_glance[bi, 25:27, :] = -0.25
-                g_glance[bi, 25:27, alt] = 0.92
+                kin_glance[bi, 25:27, :] = -0.35
+                kin_glance[bi, 25:27, alt] = 0.95
             gl_preds, gl_s, gl_su, gl_vetoes = _roll_product_controller(
                 p_comb_st, eeg_probs=p_dp_st_cal, sqi_hop=dp_st["sqi_hop"],
-                gaze_scores=g_glance, gaze_conf=g_c_gl,
+                gaze_scores=kin_glance, gaze_conf=g_c_gl,
                 imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=dp_st["ear_eog_cue"],
             )
-            arms["stress_casual_glance"] = _summarize_product_arm(gl_preds, gl_s, gl_su, p2_sw, p2_sw_s, p2_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            arms["stress_casual_glance"] = _summarize_product_arm(gl_preds, gl_s, gl_su, p3_sw, p3_sw_s, p3_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
             arms["stress_casual_glance"]["covert_veto_rate"] = float(np.mean(np.any(gl_vetoes[:, 25:32], axis=1)))
 
             # 7. Cheat-proof zero_all verification

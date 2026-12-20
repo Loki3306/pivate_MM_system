@@ -816,23 +816,25 @@ def compute_event_switch_metrics(
 class ProductControllerConfig:
     """Configuration for ``ProductTriggerVerifyController``."""
 
-    kin_trigger_thresh: float = 0.45
-    imu_trig_weight: float = 0.45
-    eog_trig_weight: float = 0.55
+    kin_trigger_thresh: float = 0.35
+    imu_trig_weight: float = 0.40
+    eog_trig_weight: float = 0.50
     gaze_dropout_thresh: float = 0.25
     min_switch_vad: float = 0.15
-    vad_prior_gain: float = 0.90
-    turntaking_prior_gain: float = 0.65
+    vad_prior_gain: float = 0.80
+    turntaking_prior_gain: float = 0.55
     covert_veto_margin: float = 0.15
     veto_min_sqi: float = 0.55
     veto_min_hops: int = 2
     clean_eeg_veto_hops: int = 7
     max_suspect_hops: int = 10
     sustain_confirm_hops: int = 4
-    confirm_llr_thresh: float = 1.75
-    slow_confirm_llr_thresh: float = 2.60
-    rho_llr: float = 0.85
-    dwell_hops: int = 6
+    confirm_llr_thresh: float = 1.25
+    slow_confirm_llr_thresh: float = 1.60
+    rho_llr: float = 0.90
+    base_hazard: float = 0.015
+    hazard_gain: float = 0.35
+    dwell_hops: int = 5
     anchor_hops: int = 4
     max_uncertainty: float = 0.985
 
@@ -859,13 +861,14 @@ class ProductTriggerVerifyController:
         self.reset()
 
     def reset(self) -> None:
-        """Reset all causal controller, LLR, VAD, and anchor states."""
+        """Reset all causal controller, sticky posterior, LLR, VAD, and anchor states."""
         self.state = TransitionState.UNCERTAIN
         self.current_candidate: int | None = None
         self.proposed_candidate: int | None = None
         self.suspect_hops = 0
         self.hops_since_switch = 0
         self.hop_count = 0
+        self.post = np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
         self.llr = np.zeros(self.k_cand, dtype=np.float64)
         self._anchor_sum = np.zeros(self.k_cand, dtype=np.float64)
         self._prev_vad: np.ndarray | None = None
@@ -931,7 +934,8 @@ class ProductTriggerVerifyController:
 
         # Warmup / initial selection
         if self.current_candidate is None:
-            score0 = np.log(ps) + vad_log_prior + kin_vec
+            self.post = ps.copy()
+            score0 = np.log(ps) + vad_log_prior + 0.35 * kin_vec
             self.current_candidate = int(np.argmax(score0))
             self.hop_count = 1
             self.hops_since_switch = self.cfg.dwell_hops
@@ -954,6 +958,7 @@ class ProductTriggerVerifyController:
 
         if self.hop_count <= self.cfg.anchor_hops:
             self._anchor_sum += ps
+            self.post = self._anchor_sum / float(self._anchor_sum.sum())
             if self.hop_count == self.cfg.anchor_hops and self.cfg.anchor_hops > 1:
                 settled = int(np.argmax(self._anchor_sum))
                 changed = (settled != cur) and not (unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh)
@@ -998,8 +1003,23 @@ class ProductTriggerVerifyController:
         kin_cand = int(np.argmax(kin_margins))
         best_kin_margin = float(kin_margins[kin_cand])
 
+        kin_triggered = best_kin_margin >= self.cfg.kin_trigger_thresh
+        kin_hazard = float(np.clip(best_kin_margin / max(1e-6, self.cfg.kin_trigger_thresh), 0.0, 1.0)) if kin_triggered else 0.0
+
+        # Update sticky Bayesian HMM posterior alongside SQI-weighted LLR
+        h_eff = float(np.clip(self.cfg.base_hazard + self.cfg.hazard_gain * kin_hazard, self.cfg.base_hazard, 0.55))
+        prior = (1.0 - h_eff) * self.post + (h_eff / max(1, self.k_cand - 1)) * (1.0 - self.post)
+        obs_blend = np.exp(
+            0.65 * np.log(ps) + 0.35 * max(0.15, sqi_val) * np.log(pe) + vad_log_prior + handoff_bonus
+        )
+        if vad_vec is not None and any_speech:
+            obs_blend = np.where(vad_vec < self.cfg.min_switch_vad, obs_blend * 0.25, obs_blend)
+        post_raw = prior * obs_blend
+        p_sum = float(post_raw.sum())
+        self.post = post_raw / p_sum if p_sum > 0.0 else np.full(self.k_cand, 1.0 / self.k_cand, dtype=np.float64)
+
         # Accumulate SQI-weighted neural + context LLR relative to current speaker
-        w_eeg = max(0.10, sqi_val)
+        w_eeg = 0.55 * max(0.15, sqi_val)
         w_steady = 0.85
         step_llr = (
             w_eeg * np.log(pe / pe[cur])
@@ -1008,15 +1028,12 @@ class ProductTriggerVerifyController:
             - vad_log_prior[cur]
             + handoff_bonus
             - handoff_bonus[cur]
-            + 0.45 * np.maximum(0.0, kin_vec - kin_vec[cur])
+            + 0.30 * np.maximum(0.0, kin_vec - kin_vec[cur])
         )
         if vad_vec is not None and any_speech:
             step_llr = np.where(vad_vec < self.cfg.min_switch_vad, step_llr - 1.5, step_llr)
-        self.llr = np.clip(self.cfg.rho_llr * self.llr + step_llr, -4.0, 8.0)
+        self.llr = np.clip(self.cfg.rho_llr * self.llr + step_llr, -3.0, 8.0)
         self.llr[cur] = 0.0
-
-        kin_triggered = best_kin_margin >= self.cfg.kin_trigger_thresh
-        kin_hazard = float(np.clip(best_kin_margin / max(1e-6, self.cfg.kin_trigger_thresh), 0.0, 1.0)) if kin_triggered else 0.0
 
         # Active SUSPECTED state: fast partial release + cortical verify / covert-attention veto
         if self.proposed_candidate is not None:
@@ -1063,14 +1080,15 @@ class ProductTriggerVerifyController:
                 prop = kin_cand
                 prop_kin_active = True
 
-            # Confirmation criteria
+            # Confirmation criteria: SQI-weighted LLR, sticky HMM posterior margin, or noisy-EEG kinematic sustain
+            hmm_agree = (self.post[prop] > self.post[cur] + 0.07) and (pe[prop] >= pe[cur] - 0.08)
             sustain_noisy_ok = (
                 prop_kin_active
                 and (self.suspect_hops >= self.cfg.sustain_confirm_hops)
-                and (sqi_val < 0.45 or (pe[prop] >= pe[cur] - 0.04))
+                and (sqi_val < 0.35 or (ps[prop] >= ps[cur] and pe[prop] >= pe[cur] - 0.04))
             )
             if self.hops_since_switch >= self.cfg.dwell_hops and (
-                self.llr[prop] >= self.cfg.confirm_llr_thresh or sustain_noisy_ok
+                self.llr[prop] >= self.cfg.confirm_llr_thresh or hmm_agree or sustain_noisy_ok
             ):
                 self.current_candidate = prop
                 self.proposed_candidate = None
@@ -1115,12 +1133,14 @@ class ProductTriggerVerifyController:
                 "used_eog_fallback": not using_optical,
             }
 
-        # Stationary-head covert attention confirmation via clean neural LLR
-        best_other = int(np.argmax(self.llr))
+        # Stationary-head covert attention confirmation via clean neural LLR or sticky HMM posterior
+        hmm_cand = int(np.argmax(self.post))
+        best_other = hmm_cand if (hmm_cand != cur and self.post[hmm_cand] > self.post[cur] + 0.10) else int(np.argmax(self.llr))
+        slow_ok = (self.llr[best_other] >= self.cfg.slow_confirm_llr_thresh) or (self.post[best_other] > self.post[cur] + 0.12)
         if (
             best_other != cur
             and self.hops_since_switch >= self.cfg.dwell_hops
-            and self.llr[best_other] >= self.cfg.slow_confirm_llr_thresh
+            and slow_ok
             and (sqi_val >= 0.35 or (vad_vec is not None and vad_vec[best_other] >= self.cfg.min_switch_vad))
         ):
             self.current_candidate = best_other

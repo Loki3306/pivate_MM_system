@@ -434,10 +434,10 @@ class OnlineSpatialDipoleAdapter:
         center_ema_alpha: float = 0.03,
         center_warmup_hops: int = 8,
         rls_forgetting: float = 0.992,
-        prior_precision: float = 4.0,
+        prior_precision: float = 12.0,
         min_sqi: float = 0.45,
         target_scale: float | None = None,
-        max_norm_ratio: float = 2.5,
+        max_norm_ratio: float = 1.6,
     ) -> None:
         self.d_dim = int(d_dim)
         if self.d_dim < 1:
@@ -553,7 +553,7 @@ def run_causal_dipole_adaptation_session(
     adapt_weights: bool = True,
     center_ema_alpha: float = 0.03,
     rls_forgetting: float = 0.992,
-    prior_precision: float = 4.0,
+    prior_precision: float = 12.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run strictly chronological causal spatial adaptation over a subject's trials `(N, T_hops, D)`.
 

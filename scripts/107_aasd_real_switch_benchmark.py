@@ -413,17 +413,25 @@ def run_aasd_benchmark(
                 st_t = torch.from_numpy(soft_seq[tr_m]).to(dev)
                 sv_t = torch.from_numpy(soft_seq[va_m]).to(dev)
                 bl, bsd = float("inf"), {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
+                ten_bs = 128
                 for _ in range(int(ten_epochs)):
                     m.train()
-                    o.zero_grad(set_to_none=True)
-                    out = m(xt)
-                    loss = compute_ten_loss_v2(out, st_t, ht, m.crf_trans, use_crf=True) if use_crf else compute_ten_loss(out, yt_h, ht)
-                    loss.backward()
-                    o.step()
+                    perm_t = torch.randperm(xt.shape[0], generator=gen, device=dev)
+                    for s0 in range(0, xt.shape[0], ten_bs):
+                        b = perm_t[s0 : s0 + ten_bs]
+                        o.zero_grad(set_to_none=True)
+                        out = m(xt[b])
+                        loss = compute_ten_loss_v2(out, st_t[b], ht[b], m.crf_trans, use_crf=True) if use_crf else compute_ten_loss(out, yt_h[b], ht[b])
+                        loss.backward()
+                        o.step()
                     m.eval()
                     with torch.no_grad():
-                        vo = m(xv)
-                        vl = float((compute_ten_loss_v2(vo, sv_t, hv, m.crf_trans, use_crf=True) if use_crf else compute_ten_loss(vo, yv_h, hv)).item())
+                        vls = []
+                        for s0 in range(0, xv.shape[0], ten_bs):
+                            vo = m(xv[s0 : s0 + ten_bs])
+                            v_l = compute_ten_loss_v2(vo, sv_t[s0 : s0 + ten_bs], hv[s0 : s0 + ten_bs], m.crf_trans, use_crf=True) if use_crf else compute_ten_loss(vo, yv_h[s0 : s0 + ten_bs], hv[s0 : s0 + ten_bs])
+                            vls.append(float(v_l.item()))
+                        vl = float(np.mean(vls))
                         if vl < bl:
                             bl, bsd = vl, {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
                 m.load_state_dict({k: v.to(dev) for k, v in bsd.items()})

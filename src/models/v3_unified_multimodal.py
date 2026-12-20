@@ -439,18 +439,36 @@ class V3RichLatentUnifiedNet(nn.Module):
         dim_feedforward_tok: int = 32,
         dim_feedforward_post: int = 64,
         dropout: float = 0.1,
+        use_modality_gate: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
         self.d_tok = int(d_tok)
         self.hidden_size = int(hidden_size)
         self.num_layers = int(gru_layers)
+        self.use_modality_gate = bool(use_modality_gate)
 
-        self.tok_in = nn.Sequential(
-            nn.Linear(self.in_dim, self.d_tok),
-            nn.LayerNorm(self.d_tok),
-            nn.GELU(),
-        )
+        if self.use_modality_gate:
+            self.eeg_idx = list(V3_EEG_FEAT_INDICES) + list(range(V3_HOP_FEATURE_DIM, self.in_dim))
+            self.gaze_idx = list(V3_GAZE_FEAT_INDICES) + [V3_DOA_CONF_INDEX]
+            self.imu_idx = list(V3_IMU_FEAT_INDICES) + list(V3_GAZE_IMU_FEAT_INDICES)
+            self.eeg_in = nn.Sequential(nn.Linear(len(self.eeg_idx), self.d_tok), nn.LayerNorm(self.d_tok), nn.GELU())
+            self.gaze_in = nn.Sequential(nn.Linear(len(self.gaze_idx), self.d_tok), nn.LayerNorm(self.d_tok), nn.GELU())
+            self.imu_in = nn.Sequential(nn.Linear(len(self.imu_idx), self.d_tok), nn.LayerNorm(self.d_tok), nn.GELU())
+            # Permutation-invariant reliability gate over [ea_margin(3), ea_std(4), q_gaze(9), q_imu(13), doa_conf(17)]
+            self.rel_idx = [3, 4, 9, 13, 17]
+            self.mod_gate = nn.Sequential(
+                nn.Linear(len(self.rel_idx) * 2, 16),
+                nn.GELU(),
+                nn.Linear(16, 3),
+            )
+            self.tok_in = None
+        else:
+            self.tok_in = nn.Sequential(
+                nn.Linear(self.in_dim, self.d_tok),
+                nn.LayerNorm(self.d_tok),
+                nn.GELU(),
+            )
         pre_layer = nn.TransformerEncoderLayer(
             d_model=self.d_tok,
             nhead=int(n_heads),
@@ -527,7 +545,29 @@ class V3RichLatentUnifiedNet(nn.Module):
             x_clean = torch.where(mask_btk.unsqueeze(-1), x_bktd, torch.zeros_like(x_bktd))
         else:
             x_clean = x_bktd
-        tok = self.tok_in(x_clean).reshape(bsz * t_hops, n_cand, self.d_tok)
+        if self.use_modality_gate:
+            e_eeg = self.eeg_in(x_clean[..., self.eeg_idx])
+            e_gaz = self.gaze_in(x_clean[..., self.gaze_idx])
+            e_imu = self.imu_in(x_clean[..., self.imu_idx])
+            rel = x_clean[..., self.rel_idx]
+            if mask_btk is not None:
+                m_f = mask_btk.unsqueeze(-1).to(rel.dtype)
+                n_act = m_f.sum(dim=2).clamp(min=1.0)
+                r_mean = (rel * m_f).sum(dim=2) / n_act
+                r_max = rel.masked_fill(~mask_btk.unsqueeze(-1), -1e4).max(dim=2).values
+            else:
+                r_mean = rel.mean(dim=2)
+                r_max = rel.max(dim=2).values
+            w_mod = torch.softmax(self.mod_gate(torch.cat([r_mean, r_max], dim=-1)), dim=-1)  # (B, T, 3)
+            tok_b = (
+                w_mod[:, :, 0:1, None] * e_eeg
+                + w_mod[:, :, 1:2, None] * e_gaz
+                + w_mod[:, :, 2:3, None] * e_imu
+            )
+            tok = tok_b.reshape(bsz * t_hops, n_cand, self.d_tok)
+        else:
+            assert self.tok_in is not None
+            tok = self.tok_in(x_clean).reshape(bsz * t_hops, n_cand, self.d_tok)
         if mask_btk is not None:
             m_flat = mask_btk.reshape(bsz * t_hops, n_cand).bool()
             tok = tok * m_flat.unsqueeze(-1).to(tok.dtype)
@@ -622,3 +662,42 @@ class V3RichLatentUnifiedNet(nn.Module):
         cand_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         return self.forward_sequence(x_bktd, cand_mask=cand_mask)
+
+
+def causal_standardize_v3_trajectories(
+    x_btkd: np.ndarray,
+    *,
+    alpha: float = 0.08,
+    eps: float = 1e-4,
+) -> np.ndarray:
+    """Strictly causal candidate-equivariant running standardization of V3 trajectories.
+
+    Normalizes unbounded continuous EEG & IMU channels (`0, 1, 2, 19, 20, 21` and any
+    extra dims `>= 26`) using causal EMA mean/std over `<= t` across candidates `K`.
+    Preserves exact `0.0` neutrality and `0.00e+00` future leakage.
+    """
+    arr = np.asarray(x_btkd, dtype=np.float32)
+    out = arr.copy()
+    if arr.ndim != 4 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return out
+    d_in = arr.shape[-1]
+    norm_idx = [0, 1, 2, 19, 20, 21] + list(range(V3_HOP_FEATURE_DIM, d_in))
+    sub = arr[..., norm_idx].astype(np.float64)  # (B, T, K, D_sub)
+    nonzero = np.max(np.abs(sub), axis=(2, 3), keepdims=True) > 1e-10
+    bsz, n_t, _, d_sub = sub.shape
+    a = float(alpha)
+
+    mu = np.mean(sub[:, 0, :, :], axis=1, keepdims=True)  # (B, 1, D_sub)
+    var = np.var(sub[:, 0, :, :], axis=1, keepdims=True) + float(eps)
+    res = np.zeros_like(sub)
+    for t in range(n_t):
+        x_t = sub[:, t, :, :]  # (B, K, D_sub)
+        if t > 0:
+            m_t = np.mean(x_t, axis=1, keepdims=True)
+            v_t = np.mean((x_t - mu) ** 2, axis=1, keepdims=True)
+            mu = (1.0 - a) * mu + a * m_t
+            var = (1.0 - a) * var + a * v_t
+        z_t = (x_t - mu) / np.sqrt(var + float(eps))
+        res[:, t, :, :] = np.where(nonzero[:, t, :, :], np.clip(z_t, -5.0, 5.0), 0.0)
+    out[..., norm_idx] = res.astype(np.float32)
+    return out

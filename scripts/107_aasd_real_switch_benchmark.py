@@ -92,8 +92,14 @@ def inspect_aasd_schema(eeg_dir: Path, audio_dir: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="AASD Zenodo 17413336 Downloader & Inspector")
     p.add_argument("--data-dir", type=Path, default=Path("/kaggle/working/aasd_data"))
+    p.add_argument("--eeg-dir", type=Path, default=None, help="Existing Processed EEG dir (skips download)")
+    p.add_argument("--audio-dir", type=Path, default=None, help="Existing Stimuli Audio dir (skips download)")
     p.add_argument("--inspect-only", action="store_true")
     args = p.parse_args(argv)
+
+    if args.eeg_dir is not None and args.audio_dir is not None:
+        inspect_aasd_schema(args.eeg_dir, args.audio_dir)
+        return 0
 
     args.data_dir.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=2) as pool:

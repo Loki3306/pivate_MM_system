@@ -368,7 +368,41 @@ def run_product_benchmark(
             az_t = torch.from_numpy(az_rad_np).to(dev)
             w_pop = dp_net.lat_path.lat_head.weight.detach().float().cpu().numpy().reshape(-1)
 
-            def _infer_dp(ee_np: np.ndarray, mm_np: np.ndarray, aa_np: np.ndarray, *, haz_trig: np.ndarray | None = None, kappa: float = 0.0, band_mask_np: np.ndarray | None = None) -> dict[str, np.ndarray]:
+            # Fit validation temperature scalar dp_temp on va_idx (zero test leakage)
+            def _fit_dp_val_temp() -> float:
+                lg_va_l = []
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
+                    for b0 in range(0, len(va_idx), 64):
+                        sl = va_idx[b0 : b0 + 64]
+                        ov = dp_net(
+                            torch.from_numpy(eeg_env_win[sl]).to(dev),
+                            torch.from_numpy(eeg_mb_win[sl]).to(dev),
+                            torch.from_numpy(aud_w_bkm[sl]).to(dev),
+                            az_t, use_sqi=True,
+                        )
+                        lg_va_l.append(ov["aad_logits"].float().cpu())
+                lg_va = torch.cat(lg_va_l, dim=0)  # (N_va, T_w, K)
+                y_va_t = torch.from_numpy(y_all[va_idx]).unsqueeze(1).expand(-1, lg_va.shape[1]).reshape(-1)
+                lg_flat = lg_va.reshape(-1, lg_va.shape[-1])
+                best_t, best_nll = 1.0, float("inf")
+                for t_cand in np.linspace(0.6, 3.2, 27):
+                    nll = float(F.cross_entropy(lg_flat / float(t_cand), y_va_t).item())
+                    if nll < best_nll:
+                        best_nll, best_t = nll, float(t_cand)
+                return best_t
+
+            dp_temp = _fit_dp_val_temp()
+
+            def _infer_dp(
+                ee_np: np.ndarray,
+                mm_np: np.ndarray,
+                aa_np: np.ndarray,
+                *,
+                haz_trig: np.ndarray | None = None,
+                kappa: float = 0.0,
+                gru_damp: float = 0.0,
+                band_mask_np: np.ndarray | None = None,
+            ) -> dict[str, np.ndarray]:
                 bs = 32 if dev.type == "cuda" else 4
                 bm_t = torch.from_numpy(band_mask_np).to(dev) if band_mask_np is not None else None
                 acc: dict[str, list[np.ndarray]] = {
@@ -386,12 +420,24 @@ def run_product_benchmark(
                             use_sqi=True,
                             hazard_trig=hb,
                             hazard_kappa=kappa,
+                            gru_damp=gru_damp,
                         )
                         for k in acc:
                             acc[k].append(o[k].float().cpu().numpy())
-                return {k: np.concatenate(v, axis=0) for k, v in acc.items()}
+                out_d = {k: np.concatenate(v, axis=0) for k, v in acc.items()}
+                out_d["aad_probs"] = s101.softmax_np(out_d["aad_logits"], dp_temp)
+                return out_d
 
-            def _adapt_dp_session(dp_out: dict[str, np.ndarray], p_kin_arr: np.ndarray, x_v3_arr: np.ndarray, vad_arr: np.ndarray, ee_np: np.ndarray) -> tuple[np.ndarray, float, float]:
+            def _adapt_dp_session(
+                dp_out: dict[str, np.ndarray],
+                p_kin_arr: np.ndarray,
+                x_v3_arr: np.ndarray,
+                vad_arr: np.ndarray,
+                ee_np: np.ndarray,
+                *,
+                haz_trig: np.ndarray | None = None,
+                gru_damp: float = 0.0,
+            ) -> tuple[np.ndarray, float, float]:
                 # Learned Gaze+Head-IMU Self-Calibration (strictly causal, zero labels!):
                 # Anchor ONLY when learned Gaze+IMU spatial posterior `p_kin` is confident + low turn + active VAD
                 g_cf = x_v3_arr[:, :, 0, 16]
@@ -418,17 +464,20 @@ def run_product_benchmark(
                     s_lat_cal[idx] = sl_s
 
                 nz = torch.from_numpy((np.abs(ee_np).sum(axis=(1, 2)) > 0).astype(np.float32)).to(dev)
-                probs_l = []
+                logits_l = []
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
                     for b0 in range(0, len(ee_np), 64):
+                        hb = torch.from_numpy(haz_trig[b0 : b0 + 64]).to(dev) if haz_trig is not None else None
                         o = dp_net.score_from_paths(
                             torch.from_numpy(dp_out["s_env"][b0 : b0 + 64]).to(dev),
                             torch.from_numpy(s_lat_cal[b0 : b0 + 64]).to(dev),
                             torch.from_numpy(dp_out["sym_feat"][b0 : b0 + 64]).to(dev),
                             nz[b0 : b0 + 64],
+                            hazard_trig=hb,
+                            gru_damp=gru_damp,
                         )
-                        probs_l.append(o["aad_probs"].float().cpu().numpy())
-                return np.concatenate(probs_l, axis=0), anch_frac, anch_acc
+                        logits_l.append(o["aad_logits"].float().cpu().numpy())
+                return s101.softmax_np(np.concatenate(logits_l, axis=0), dp_temp), anch_frac, anch_acc
 
             vad_st = _compute_causal_audio_vad_np(aud_te)
             vad_sw = _compute_causal_audio_vad_np(aud_sw)
@@ -436,23 +485,26 @@ def run_product_benchmark(
             dp_st = _infer_dp(e_env_te, e_mb_te, aud_te)
             dp_st_8_29 = _infer_dp(e_env_te, e_mb_te, aud_te, band_mask_np=np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32))
             dp_sw_pass1 = _infer_dp(e_env_sw, e_mb_sw, aud_sw)
-            # Trigger hazard flush on learned Gaze+IMU posterior shift OR neural hazard (1-hop lagged, strictly causal)
+            # 1-hop shifted neural hazard for pure EEG arm; neural+kinematic hazard for multimodal arms
+            haz_eeg_shift = np.concatenate([np.zeros_like(dp_sw_pass1["hazard_prob"][:, :1]), dp_sw_pass1["hazard_prob"][:, :-1]], axis=1).astype(np.float32)
             p_kin_prev = np.concatenate([p_kin_sw[:, :1, :], p_kin_sw[:, :-1, :]], axis=1)
             kin_tv_sw = np.clip(0.5 * np.sum(np.abs(p_kin_sw - p_kin_prev), axis=-1) * 2.0, 0.0, 1.0)
             haz_trig_sw = np.maximum(dp_sw_pass1["hazard_prob"], kin_tv_sw)
             haz_trig_sw = np.concatenate([np.zeros_like(haz_trig_sw[:, :1]), haz_trig_sw[:, :-1]], axis=1).astype(np.float32)
-            dp_sw = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75)
+
+            dp_sw_eeg = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_eeg_shift, kappa=0.75, gru_damp=0.85)
+            dp_sw = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75, gru_damp=0.85)
 
             p_dp_st_cal, anch_frac, anch_acc = _adapt_dp_session(dp_st, p_kin_st, x_te_v3, vad_st, e_env_te)
             p_dp_st_8_29, _, _ = _adapt_dp_session(dp_st_8_29, p_kin_st, x_te_v3, vad_st, e_env_te)
-            p_dp_sw_cal, _, _ = _adapt_dp_session(dp_sw, p_kin_sw, x_te_sw, vad_sw, e_env_sw)
+            p_dp_sw_cal, _, _ = _adapt_dp_session(dp_sw, p_kin_sw, x_te_sw, vad_sw, e_env_sw, haz_trig=haz_trig_sw, gru_damp=0.85)
 
             def _vote_30s_acc(p_arr: np.ndarray) -> float:
                 preds = p_arr.argmax(axis=-1)
                 return float(np.mean([np.bincount(preds[i], minlength=4).argmax() == int(y_te[i]) for i in range(len(y_te))]))
 
             s80._log(
-                f"[ProbeB Diag Fold {fold_id}] Raw 30s 4w: V3={_vote_30s_acc(p_v3_st):.3f} | V3_Kin={_vote_30s_acc(p_kin_st):.3f} | "
+                f"[ProbeB Diag Fold {fold_id}] Raw 30s 4w (dp_T={dp_temp:.2f}): V3={_vote_30s_acc(p_v3_st):.3f} | V3_Kin={_vote_30s_acc(p_kin_st):.3f} | "
                 f"DP_uncal={_vote_30s_acc(dp_st['aad_probs']):.3f} | DP_cal_all4={_vote_30s_acc(p_dp_st_cal):.3f} | "
                 f"DP_cal_8_29Hz={_vote_30s_acc(p_dp_st_8_29):.3f} | KinAnch={100*anch_frac:.1f}% (align={100*anch_acc:.1f}%)"
             )
@@ -485,7 +537,7 @@ def run_product_benchmark(
 
             # 2. p1_dualpath_eeg_hmm (New 6-ch DualPath EEG alone + HMM — zero gaze/IMU!)
             p1_st, p1_st_s, p1_st_su = _roll_dest_hmm(dp_st["aad_probs"], dp_st["hazard_prob"])
-            p1_sw, p1_sw_s, p1_sw_su = _roll_dest_hmm(dp_sw["aad_probs"], dp_sw["hazard_prob"])
+            p1_sw, p1_sw_s, p1_sw_su = _roll_dest_hmm(dp_sw_eeg["aad_probs"], dp_sw_eeg["hazard_prob"])
             arms["p1_dualpath_eeg_hmm"] = _summarize_product_arm(p1_st, p1_st_s, p1_st_su, p1_sw, p1_sw_s, p1_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
 
             # 3. p2_dp_primary_v3_hmm (Kin-Anchored DualPath 1.0 + V3 0.30 + HMM)
@@ -520,7 +572,7 @@ def run_product_benchmark(
                             arr_m[bi, s0:s1, :, 3] += rng_s.normal(0.0, 4.5, size=(32, 6)).astype(np.float32)
                             arr_e[bi, s0:s1, :] += rng_s.normal(0.0, 3.0, size=(32, 6)).astype(np.float32)
             dp_emg_st = _infer_dp(e_env_emg_st, e_mb_emg_st, aud_te)
-            dp_emg_sw = _infer_dp(e_env_emg_sw, e_mb_emg_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75)
+            dp_emg_sw = _infer_dp(e_env_emg_sw, e_mb_emg_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.75, gru_damp=0.85)
             p_emg_st = _fuse_dp_primary(dp_emg_st["aad_probs"], p_v3_st, 0.30)
             p_emg_sw = _fuse_dp_primary(dp_emg_sw["aad_probs"], p_v3_sw, 0.30)
             pe_st, pe_st_s, pe_st_su, _ = _roll_product_controller(

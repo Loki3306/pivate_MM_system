@@ -537,6 +537,9 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
         s_lat: torch.Tensor,
         sym_feat: torch.Tensor,
         eeg_nz: torch.Tensor,
+        *,
+        hazard_trig: torch.Tensor | None = None,
+        gru_damp: float = 0.0,
     ) -> dict[str, torch.Tensor]:
         """Compute downstream AAD & switch hazard outputs from pre-extracted dual paths."""
         bsz, n_hops, k_cand, _ = s_env.shape
@@ -547,7 +550,19 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
         tok = self.cand_in(cand_feats).reshape(bsz * n_hops, k_cand, 24)
         h_set = self.set_attn(tok).reshape(bsz, n_hops, k_cand, 24)
         g_in = h_set.permute(0, 2, 1, 3).reshape(bsz * k_cand, n_hops, 24)
-        g_out, _ = self.cand_gru(g_in)
+        if hazard_trig is not None and float(gru_damp) > 0.0 and n_hops > 0:
+            hz_bt = hazard_trig.to(device=g_in.device, dtype=g_in.dtype).clamp(0.0, 1.0)
+            h_state = g_in.new_zeros((1, bsz * k_cand, self.hidden_size))
+            out_steps = []
+            for hi in range(n_hops):
+                damp_k = (1.0 - float(gru_damp) * hz_bt[:, hi]).clamp(0.05, 1.0)
+                damp_bk = damp_k.unsqueeze(1).expand(bsz, k_cand).reshape(1, bsz * k_cand, 1)
+                h_state = h_state * damp_bk
+                o_t, h_state = self.cand_gru(g_in[:, hi : hi + 1, :], h_state)
+                out_steps.append(o_t)
+            g_out = torch.cat(out_steps, dim=1)
+        else:
+            g_out, _ = self.cand_gru(g_in)
         h_btkd = g_out.reshape(bsz, k_cand, n_hops, self.hidden_size).permute(0, 2, 1, 3)
 
         aad_logits = self.aad_head(h_btkd).squeeze(-1)  # (B, T_hops, K)
@@ -582,6 +597,7 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
         use_sqi: bool = False,
         hazard_trig: torch.Tensor | None = None,
         hazard_kappa: float = 0.0,
+        gru_damp: float = 0.0,
         s_lat_override: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         bsz, n_t, _ = eeg_env_btc.shape
@@ -614,7 +630,10 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
             d_lr = eeg_env_btc.new_zeros((bsz, n_hops, self.d_common))
 
         eeg_nz = (eeg_env_btc.abs().sum(dim=(1, 2)) + eeg_mb_btcb.abs().sum(dim=(1, 2, 3)) > 0)
-        res = self.score_from_paths(s_env, s_lat, sym_feat, eeg_nz)
+        res = self.score_from_paths(
+            s_env, s_lat, sym_feat, eeg_nz,
+            hazard_trig=hazard_trig, gru_damp=float(gru_damp),
+        )
         res["d_lr"] = d_lr
         res["sym_feat"] = sym_feat
         res["sqi_hop"] = sqi_hop

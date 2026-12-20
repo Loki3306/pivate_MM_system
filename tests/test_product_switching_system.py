@@ -231,3 +231,30 @@ def test_probe_a_fast_smoke() -> None:
         assert k in res["arms"]
     assert res["arms"]["a0_dualpath_base"]["zero_eeg_spread"] < 1e-6
 
+
+def test_gru_hazard_damping_causality_and_neutrality() -> None:
+    torch.manual_seed(11)
+    net = CausalDualPathMultibandSwitchNet(n_eeg_ch=6, n_bands=4, d_common=8, hidden_size=16, mode="dualpath")
+    net.eval()
+
+    e_env = torch.randn(2, 640, 6) * 0.6
+    e_mb = torch.randn(2, 640, 6, 4) * 0.6
+    aud = torch.randn(2, 4, 8, 640)
+    az = torch.deg2rad(torch.tensor([-67.5, -22.5, 22.5, 67.5], dtype=torch.float32))
+    haz = torch.zeros(2, 20)
+    haz[:, 10] = 1.0
+
+    with torch.no_grad():
+        o_zero = net(torch.zeros_like(e_env), torch.zeros_like(e_mb), aud, az, use_sqi=True, hazard_trig=haz, hazard_kappa=0.75, gru_damp=0.85)
+        assert float((o_zero["aad_probs"] - 0.25).abs().max()) == 0.0
+
+        o_clean = net(e_env, e_mb, aud, az, use_sqi=True, hazard_trig=haz, hazard_kappa=0.75, gru_damp=0.85)
+        e_env_p, e_mb_p, aud_p = e_env.clone(), e_mb.clone(), aud.clone()
+        e_env_p[:, 320:] += 3.0
+        e_mb_p[:, 320:] += 3.0
+        aud_p[:, :, :, 320:] += 3.0
+        o_pert = net(e_env_p, e_mb_p, aud_p, az, use_sqi=True, hazard_trig=haz, hazard_kappa=0.75, gru_damp=0.85)
+        assert float((o_clean["aad_probs"][:, :10] - o_pert["aad_probs"][:, :10]).abs().max()) == 0.0
+        assert float((o_clean["aad_probs"][:, 10:] - o_pert["aad_probs"][:, 10:]).abs().max()) > 1e-3
+
+

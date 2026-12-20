@@ -78,14 +78,10 @@ def inspect_aasd_schema(eeg_dir: Path, audio_dir: Path) -> None:
                         data_a = np.asarray(v.data)
                         print(f"    .data shape={data_a.shape} dtype={data_a.dtype}")
                     if hasattr(v, "event"):
-                        ev = v.event
-                        print(f"    .event len={len(ev) if hasattr(ev, '__len__') else 1}")
-                        if hasattr(ev, "__len__") and len(ev) > 0:
-                            e_attrs = [a for a in dir(ev[0]) if not a.startswith("_")]
-                            print(f"    .event[0] attrs={e_attrs}")
-                            for ei in range(min(25, len(ev))):
-                                vals = {a: getattr(ev[ei], a) for a in e_attrs}
-                                print(f"      ev[{ei}]: {vals}")
+                        ev = np.asarray(v.event)
+                        print(f"    .event shape={ev.shape} dtype={ev.dtype}")
+                        for ei in range(min(25, len(ev))):
+                            print(f"      ev[{ei}]: {ev[ei]}")
         except NotImplementedError:
             import h5py
             with h5py.File(str(sample_mat), "r") as f:

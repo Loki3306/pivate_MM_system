@@ -411,7 +411,199 @@ def causal_whiten_batch_64hz(
     return _restore_type(out, is_torch, device)
 
 
+class OnlineSpatialDipoleAdapter:
+    """Strictly causal per-user spatial dipole centering & Gaze-Anchored RLS adapter.
+
+    Designed for unseen-user (`LOSO`) adaptation during wearable use:
+      1. Stage 1A (Unsupervised `d_LR` resting-asymmetry centering): maintains a causal
+         trailing EMA `mu_d` updated on clean hops (`sqi >= min_sqi`) and subtracts it
+         BEFORE predicting the current hop, eliminating static ear-contact/hemispheric offsets.
+      2. Stage 1B (Gaze-Anchored or Self-Anchored Regularized RLS): updates `w_user` toward
+         user-specific ear dipole geometry `(S_xx + rho*I) w = s_xy + rho*w_pop` only on
+         high-confidence anchor hops (`anchor_weight > 0` and `sqi >= min_sqi`), shrinking
+         safely toward frozen population weights `w_pop`.
+
+    Enforces exact `d_lr == 0 -> lat_scalar == 0.0` neutrality and zero future leakage.
+    """
+
+    def __init__(
+        self,
+        d_dim: int = 16,
+        pop_weight: np.ndarray | None = None,
+        *,
+        center_ema_alpha: float = 0.03,
+        center_warmup_hops: int = 8,
+        rls_forgetting: float = 0.992,
+        prior_precision: float = 4.0,
+        min_sqi: float = 0.45,
+        target_scale: float | None = None,
+        max_norm_ratio: float = 2.5,
+    ) -> None:
+        self.d_dim = int(d_dim)
+        if self.d_dim < 1:
+            raise ValueError(f"d_dim must be >= 1, got {d_dim}")
+        self.center_ema_alpha = float(np.clip(center_ema_alpha, 1e-4, 1.0))
+        self.center_warmup_hops = max(0, int(center_warmup_hops))
+        self.rls_forgetting = float(np.clip(rls_forgetting, 0.5, 1.0))
+        self.prior_precision = float(max(1e-3, prior_precision))
+        self.min_sqi = float(np.clip(min_sqi, 0.0, 1.0))
+        self.max_norm_ratio = float(max(1.0, max_norm_ratio))
+
+        if pop_weight is None:
+            self.w_pop = np.zeros((self.d_dim,), dtype=np.float64)
+        else:
+            w = np.asarray(pop_weight, dtype=np.float64).reshape(-1)
+            if w.shape != (self.d_dim,):
+                raise ValueError(f"Expected pop_weight shape ({self.d_dim},), got {w.shape}")
+            self.w_pop = w.copy()
+
+        pop_norm = float(np.linalg.norm(self.w_pop))
+        self.target_scale = float(target_scale) if target_scale is not None else max(0.75, pop_norm)
+        self._eye = np.eye(self.d_dim, dtype=np.float64)
+        self.reset()
+
+    def reset(self, pop_weight: np.ndarray | None = None) -> None:
+        """Reset causal `mu_d` and RLS adapter back to population prior `w_pop`."""
+        if pop_weight is not None:
+            w = np.asarray(pop_weight, dtype=np.float64).reshape(-1)
+            if w.shape != (self.d_dim,):
+                raise ValueError(f"Expected pop_weight shape ({self.d_dim},), got {w.shape}")
+            self.w_pop = w.copy()
+        self.mu_d = np.zeros((self.d_dim,), dtype=np.float64)
+        self._center_updates = 0
+        self.S_xx = np.zeros((self.d_dim, self.d_dim), dtype=np.float64)
+        self.s_xy = np.zeros((self.d_dim,), dtype=np.float64)
+        self.w_user = self.w_pop.copy()
+        self.n_anchor_updates = 0
+
+    def step(
+        self,
+        d_lr_t: np.ndarray | torch.Tensor,
+        *,
+        sin_az_target: float | None = None,
+        anchor_weight: float = 0.0,
+        sqi: float = 1.0,
+        center_dipole: bool = True,
+        adapt_weights: bool = True,
+    ) -> dict[str, Any]:
+        """Predict first (strictly causal), then update centering and RLS spatial weights."""
+        d_np, _, _ = _to_numpy_f64(d_lr_t)
+        d_vec = np.nan_to_num(d_np.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        if d_vec.shape != (self.d_dim,):
+            raise ValueError(f"Expected d_lr shape ({self.d_dim},), got {d_vec.shape}")
+
+        if float(np.linalg.norm(d_vec)) == 0.0:
+            return {
+                "lat_scalar": 0.0,
+                "d_centered": np.zeros((self.d_dim,), dtype=np.float32),
+                "updated_anchor": False,
+            }
+
+        blend = (
+            min(1.0, float(self._center_updates) / float(self.center_warmup_hops))
+            if self.center_warmup_hops > 0
+            else (1.0 if self._center_updates > 0 else 0.0)
+        )
+        d_centered = d_vec - (blend * self.mu_d if center_dipole else 0.0)
+        lat_scalar = float(np.dot(d_centered, self.w_user))
+
+        sqi_val = float(sqi) if np.isfinite(sqi) else 0.0
+        if center_dipole and sqi_val >= self.min_sqi:
+            if self._center_updates == 0:
+                self.mu_d = d_vec.copy()
+            else:
+                a = self.center_ema_alpha
+                self.mu_d = (1.0 - a) * self.mu_d + a * d_vec
+            self._center_updates += 1
+
+        updated_anchor = False
+        aw = float(anchor_weight) if np.isfinite(anchor_weight) else 0.0
+        if adapt_weights and sin_az_target is not None and aw > 0.0 and sqi_val >= self.min_sqi and np.isfinite(sin_az_target):
+            w_eff = aw * sqi_val
+            y_tgt = float(sin_az_target) * self.target_scale
+            self.S_xx = self.rls_forgetting * self.S_xx + w_eff * np.outer(d_centered, d_centered)
+            self.s_xy = self.rls_forgetting * self.s_xy + w_eff * d_centered * y_tgt
+            lhs = self.S_xx + self.prior_precision * self._eye
+            rhs = self.s_xy + self.prior_precision * self.w_pop
+            w_new = np.linalg.solve(lhs, rhs)
+            max_norm = self.max_norm_ratio * max(1.0, float(np.linalg.norm(self.w_pop)))
+            n_w = float(np.linalg.norm(w_new))
+            if n_w > max_norm:
+                w_new = w_new * (max_norm / n_w)
+            self.w_user = w_new
+            self.n_anchor_updates += 1
+            updated_anchor = True
+
+        return {
+            "lat_scalar": lat_scalar,
+            "d_centered": d_centered.astype(np.float32),
+            "updated_anchor": updated_anchor,
+        }
+
+
+def run_causal_dipole_adaptation_session(
+    d_lr_ntd: np.ndarray,
+    cand_az_rad_ntk: np.ndarray,
+    *,
+    pop_weight: np.ndarray,
+    sqi_nt: np.ndarray | None = None,
+    anchor_az_nt: np.ndarray | None = None,
+    anchor_weight_nt: np.ndarray | None = None,
+    center_dipole: bool = True,
+    adapt_weights: bool = True,
+    center_ema_alpha: float = 0.03,
+    rls_forgetting: float = 0.992,
+    prior_precision: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run strictly chronological causal spatial adaptation over a subject's trials `(N, T_hops, D)`.
+
+    Trials are processed strictly in order `0 .. N-1` and hops `0 .. T_hops-1`, mimicking
+    continuous wearable headset use across one unseen user's session while preserving exact
+    zero-input neutrality (`d_lr == 0 -> s_lat == 0.0`).
+
+    Returns `(s_lat_ntk, lat_scalar_nt)`.
+    """
+    d_arr = np.asarray(d_lr_ntd, dtype=np.float64)
+    n_tr, n_hops, d_dim = d_arr.shape
+    az_arr = np.asarray(cand_az_rad_ntk, dtype=np.float64)
+    k_cand = az_arr.shape[-1]
+
+    adapter = OnlineSpatialDipoleAdapter(
+        d_dim=d_dim,
+        pop_weight=pop_weight,
+        center_ema_alpha=center_ema_alpha,
+        rls_forgetting=rls_forgetting,
+        prior_precision=prior_precision,
+    )
+    lat_scalar = np.zeros((n_tr, n_hops), dtype=np.float32)
+    s_lat = np.zeros((n_tr, n_hops, k_cand), dtype=np.float32)
+
+    for ni in range(n_tr):
+        for ti in range(n_hops):
+            sqi_v = 1.0 if sqi_nt is None else float(sqi_nt[ni, ti])
+            az_t = None if anchor_az_nt is None else float(anchor_az_nt[ni, ti])
+            aw_t = 0.0 if anchor_weight_nt is None else float(anchor_weight_nt[ni, ti])
+            res = adapter.step(
+                d_arr[ni, ti],
+                sin_az_target=az_t,
+                anchor_weight=aw_t,
+                sqi=sqi_v,
+                center_dipole=center_dipole,
+                adapt_weights=adapt_weights,
+            )
+            ls = float(res["lat_scalar"])
+            lat_scalar[ni, ti] = ls
+            if abs(ls) > 0.0:
+                az_k = az_arr[ni, ti] if az_arr.ndim == 3 else (az_arr[ni] if az_arr.ndim == 2 else az_arr)
+                raw_k = ls * np.sin(az_k)
+                s_lat[ni, ti] = (raw_k - np.mean(raw_k)).astype(np.float32)
+
+    return s_lat, lat_scalar
+
+
 __all__ = [
     "CausalSubjectCalibrator",
+    "OnlineSpatialDipoleAdapter",
     "causal_whiten_batch_64hz",
+    "run_causal_dipole_adaptation_session",
 ]

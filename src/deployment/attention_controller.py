@@ -810,3 +810,334 @@ def compute_event_switch_metrics(
         "sw_5_0s_per_trans_mean": float(np.mean(per_trans_by_win["5_0s"])) if per_trans_by_win["5_0s"] else 0.0,
         "sw_10_0s_per_trans_mean": float(np.mean(per_trans_by_win["10_0s"])) if per_trans_by_win["10_0s"] else 0.0,
     }
+
+
+@dataclass
+class ProductControllerConfig:
+    """Configuration for ``ProductTriggerVerifyController``."""
+
+    kin_trigger_thresh: float = 0.28
+    imu_trig_weight: float = 0.45
+    eog_trig_weight: float = 0.55
+    gaze_dropout_thresh: float = 0.25
+    min_switch_vad: float = 0.15
+    vad_prior_gain: float = 0.90
+    turntaking_prior_gain: float = 0.65
+    covert_veto_margin: float = 0.12
+    veto_min_sqi: float = 0.55
+    veto_min_hops: int = 2
+    max_suspect_hops: int = 8
+    sustain_confirm_hops: int = 4
+    confirm_llr_thresh: float = 1.65
+    slow_confirm_llr_thresh: float = 2.60
+    rho_llr: float = 0.85
+    dwell_hops: int = 4
+    anchor_hops: int = 4
+    max_uncertainty: float = 0.985
+
+
+class ProductTriggerVerifyController:
+    """Strictly causal Trigger-and-Verify product controller with noisy-EEG priors.
+
+    Combines:
+      - Stage A (Fast Kinematic Trigger, 0.25-0.5s): Head turn + Gaze (or `EarEOG` fallback
+        when optical gaze drops out) transitions into `SUSPECTED` for immediate asymmetric
+        partial audio release (`-8 dB -> -2.5 dB`) and emits `kinematic_hazard`.
+      - Stage B (Cortical Verification / Covert-Attention Veto): Accumulates `SQI_t`-weighted
+        cortical LLR to confirm switches or veto casual glances when clean stationary EEG still
+        tracks `current_candidate`.
+      - Stage C (Noisy-EEG Context Priors): Active-speaker `VAD` competition masking and
+        conversational turn-taking handoff priors stabilize decisions when `SQI_t` drops.
+    """
+
+    def __init__(self, k_cand: int = 4, config: ProductControllerConfig | None = None) -> None:
+        self.k_cand = int(k_cand)
+        if self.k_cand < 2:
+            raise ValueError(f"Expected k_cand >= 2, got {k_cand}")
+        self.cfg = config or ProductControllerConfig()
+        self.reset()
+
+    def reset(self) -> None:
+        """Reset all causal controller, LLR, VAD, and anchor states."""
+        self.state = TransitionState.UNCERTAIN
+        self.current_candidate: int | None = None
+        self.proposed_candidate: int | None = None
+        self.suspect_hops = 0
+        self.hops_since_switch = 0
+        self.hop_count = 0
+        self.llr = np.zeros(self.k_cand, dtype=np.float64)
+        self._anchor_sum = np.zeros(self.k_cand, dtype=np.float64)
+        self._prev_vad: np.ndarray | None = None
+
+    def update(
+        self,
+        p_steady: np.ndarray,
+        *,
+        eeg_probs: np.ndarray | None = None,
+        sqi: float = 1.0,
+        gaze_scores: np.ndarray | None = None,
+        gaze_conf: float = 0.0,
+        imu_turn_toward: np.ndarray | None = None,
+        vad: np.ndarray | None = None,
+        ear_eog_scores: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Process one 0.5 s hop causally and emit state, target, suspect, hazard, and veto flag."""
+        ps = np.asarray(p_steady, dtype=np.float64)
+        if ps.shape != (self.k_cand,) or not np.all(np.isfinite(ps)) or np.any(ps < 0.0) or float(ps.sum()) <= 0.0:
+            raise ValueError(f"Invalid p_steady: expected finite non-negative length {self.k_cand}")
+        ps = np.clip(ps / float(ps.sum()), 1e-8, 1.0)
+        ps /= float(ps.sum())
+
+        if eeg_probs is None:
+            pe = ps.copy()
+        else:
+            pe = np.asarray(eeg_probs, dtype=np.float64)
+            pe = np.clip(pe / max(float(pe.sum()), 1e-12), 1e-8, 1.0)
+            pe /= float(pe.sum())
+
+        sqi_val = float(np.clip(sqi if np.isfinite(sqi) else 0.0, 0.0, 1.0))
+        g_conf = float(np.clip(gaze_conf if np.isfinite(gaze_conf) else 0.0, 0.0, 1.0))
+        g_sc = np.zeros(self.k_cand, dtype=np.float64) if gaze_scores is None else np.nan_to_num(np.asarray(gaze_scores, dtype=np.float64))
+        imu_sc = np.zeros(self.k_cand, dtype=np.float64) if imu_turn_toward is None else np.nan_to_num(np.asarray(imu_turn_toward, dtype=np.float64))
+        eog_sc = np.zeros(self.k_cand, dtype=np.float64) if ear_eog_scores is None else np.nan_to_num(np.asarray(ear_eog_scores, dtype=np.float64))
+
+        # Contextual Active-Speaker VAD Competition + Conversational Turn-Taking Priors
+        vad_vec: np.ndarray | None = None
+        any_speech = False
+        vad_log_prior = np.zeros(self.k_cand, dtype=np.float64)
+        handoff_bonus = np.zeros(self.k_cand, dtype=np.float64)
+        if vad is not None:
+            vad_vec = np.clip(np.nan_to_num(np.asarray(vad, dtype=np.float64)), 0.0, 1.0)
+            any_speech = bool(np.max(vad_vec) > 0.10)
+            noise_scale = 0.25 + 0.75 * (1.0 - sqi_val)
+            vad_log_prior = self.cfg.vad_prior_gain * noise_scale * (vad_vec - float(np.mean(vad_vec)))
+            if self._prev_vad is not None and self.current_candidate is not None:
+                cur_drop = (self._prev_vad[self.current_candidate] > 0.45) and (vad_vec[self.current_candidate] < 0.25)
+                if cur_drop:
+                    rising = (self._prev_vad < 0.35) & (vad_vec > 0.50)
+                    handoff_bonus = np.where(rising, self.cfg.turntaking_prior_gain * noise_scale, 0.0)
+            self._prev_vad = vad_vec.copy()
+
+        # Kinematic trigger score: Optical Gaze + Head IMU, or EarEOG + Head IMU on optical dropout
+        using_optical = g_conf >= self.cfg.gaze_dropout_thresh
+        if using_optical:
+            kin_vec = g_conf * g_sc + self.cfg.imu_trig_weight * imu_sc
+        else:
+            kin_vec = self.cfg.eog_trig_weight * eog_sc + self.cfg.imu_trig_weight * imu_sc
+
+        unc = compute_normalized_entropy(ps)
+        kin_energy = float(np.max(kin_vec) - np.min(kin_vec)) if self.k_cand >= 2 else 0.0
+
+        # Warmup / initial selection
+        if self.current_candidate is None:
+            score0 = np.log(ps) + vad_log_prior + kin_vec
+            self.current_candidate = int(np.argmax(score0))
+            self.hop_count = 1
+            self.hops_since_switch = self.cfg.dwell_hops
+            self._anchor_sum = ps.copy()
+            is_unc = (unc > self.cfg.max_uncertainty) and (kin_energy < self.cfg.kin_trigger_thresh)
+            self.state = TransitionState.UNCERTAIN if is_unc else TransitionState.STEADY
+            return {
+                "state": self.state.name,
+                "selected": self.current_candidate,
+                "suspect": self.current_candidate,
+                "change": False,
+                "kinematic_hazard": 0.0,
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        self.hop_count += 1
+        self.hops_since_switch += 1
+        cur = int(self.current_candidate)
+
+        if self.hop_count <= self.cfg.anchor_hops:
+            self._anchor_sum += ps
+            if self.hop_count == self.cfg.anchor_hops and self.cfg.anchor_hops > 1:
+                settled = int(np.argmax(self._anchor_sum))
+                changed = (settled != cur) and not (unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh)
+                if changed:
+                    self.current_candidate = settled
+                    self.hops_since_switch = 0
+                cur = int(self.current_candidate)
+            self.state = TransitionState.UNCERTAIN if (unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh) else TransitionState.STEADY
+            return {
+                "state": self.state.name,
+                "selected": cur,
+                "suspect": cur,
+                "change": False,
+                "kinematic_hazard": 0.0,
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        # Exact zero / pure-noise deadzone: never hallucinate switches without signal
+        if unc > self.cfg.max_uncertainty and kin_energy < self.cfg.kin_trigger_thresh and sqi_val < 0.05:
+            self.state = TransitionState.UNCERTAIN
+            self.proposed_candidate = None
+            self.suspect_hops = 0
+            self.llr[:] = 0.0
+            return {
+                "state": self.state.name,
+                "selected": cur,
+                "suspect": cur,
+                "change": False,
+                "kinematic_hazard": 0.0,
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        # Kinematic alternative relative to current candidate
+        kin_margins = kin_vec - kin_vec[cur]
+        kin_margins[cur] = -1e9
+        if vad_vec is not None and any_speech:
+            # VAD competition masking: never trigger kinematic switch to a silent speaker
+            silent = vad_vec < self.cfg.min_switch_vad
+            kin_margins = np.where(silent, -1e9, kin_margins)
+        kin_cand = int(np.argmax(kin_margins))
+        best_kin_margin = float(kin_margins[kin_cand])
+
+        # Accumulate SQI-weighted neural + context LLR relative to current speaker
+        w_eeg = max(0.10, sqi_val)
+        w_steady = 0.85
+        step_llr = (
+            w_eeg * np.log(pe / pe[cur])
+            + w_steady * np.log(ps / ps[cur])
+            + vad_log_prior
+            - vad_log_prior[cur]
+            + handoff_bonus
+            - handoff_bonus[cur]
+            + 0.45 * np.maximum(0.0, kin_vec - kin_vec[cur])
+        )
+        if vad_vec is not None and any_speech:
+            step_llr = np.where(vad_vec < self.cfg.min_switch_vad, step_llr - 1.5, step_llr)
+        self.llr = np.clip(self.cfg.rho_llr * self.llr + step_llr, -4.0, 8.0)
+        self.llr[cur] = 0.0
+
+        kin_triggered = best_kin_margin >= self.cfg.kin_trigger_thresh
+        kin_hazard = float(np.clip(best_kin_margin / max(1e-6, self.cfg.kin_trigger_thresh), 0.0, 1.0)) if kin_triggered else 0.0
+
+        # Active SUSPECTED state: fast partial release + cortical verify / covert-attention veto
+        if self.proposed_candidate is not None:
+            prop = int(self.proposed_candidate)
+            self.suspect_hops += 1
+            prop_kin_margin = float(kin_vec[prop] - kin_vec[cur])
+            prop_kin_active = prop_kin_margin >= 0.50 * self.cfg.kin_trigger_thresh
+
+            # Covert-Attention Veto: clean EEG strongly favors current talker OR brief glance ended before confirmation
+            clean_eeg_veto = (
+                (sqi_val >= self.cfg.veto_min_sqi)
+                and (self.suspect_hops >= self.cfg.veto_min_hops)
+                and ((pe[cur] - pe[prop]) >= self.cfg.covert_veto_margin)
+                and (self.llr[prop] < 0.7 * self.cfg.confirm_llr_thresh)
+            )
+            glance_dropped = (not prop_kin_active) and (self.suspect_hops >= self.cfg.veto_min_hops) and (self.llr[prop] < 0.5 * self.cfg.confirm_llr_thresh)
+            timed_out = self.suspect_hops > self.cfg.max_suspect_hops
+            if clean_eeg_veto or glance_dropped or timed_out:
+                self.proposed_candidate = None
+                self.suspect_hops = 0
+                self.llr[prop] = min(0.0, self.llr[prop])
+                self.state = TransitionState.STEADY
+                return {
+                    "state": self.state.name,
+                    "selected": cur,
+                    "suspect": cur,
+                    "change": False,
+                    "kinematic_hazard": 0.0,
+                    "vetoed": bool(clean_eeg_veto or glance_dropped),
+                    "used_eog_fallback": not using_optical,
+                }
+
+            # If a different candidate clearly took over kinematics, retarget proposal
+            if kin_triggered and kin_cand != prop and best_kin_margin > prop_kin_margin + 0.10:
+                self.proposed_candidate = kin_cand
+                self.suspect_hops = 1
+                prop = kin_cand
+                prop_kin_active = True
+
+            # Confirmation criteria
+            sustain_noisy_ok = (
+                prop_kin_active
+                and (self.suspect_hops >= self.cfg.sustain_confirm_hops)
+                and (sqi_val < 0.45 or (pe[prop] >= pe[cur] - 0.04))
+            )
+            if self.hops_since_switch >= self.cfg.dwell_hops and (
+                self.llr[prop] >= self.cfg.confirm_llr_thresh or sustain_noisy_ok
+            ):
+                self.current_candidate = prop
+                self.proposed_candidate = None
+                self.suspect_hops = 0
+                self.hops_since_switch = 0
+                self.llr[:] = 0.0
+                self.state = TransitionState.CONFIRMED
+                return {
+                    "state": self.state.name,
+                    "selected": prop,
+                    "suspect": prop,
+                    "change": True,
+                    "kinematic_hazard": kin_hazard,
+                    "vetoed": False,
+                    "used_eog_fallback": not using_optical,
+                }
+
+            self.state = TransitionState.IN_PROGRESS if self.suspect_hops >= 2 else TransitionState.SUSPECTED
+            return {
+                "state": self.state.name,
+                "selected": cur,
+                "suspect": prop,
+                "change": False,
+                "kinematic_hazard": max(kin_hazard, 0.5),
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        # Enter SUSPECTED on fast kinematic trigger
+        if kin_triggered and self.hops_since_switch >= self.cfg.dwell_hops:
+            self.proposed_candidate = kin_cand
+            self.suspect_hops = 1
+            self.llr[kin_cand] = max(0.0, self.llr[kin_cand])
+            self.state = TransitionState.SUSPECTED
+            return {
+                "state": self.state.name,
+                "selected": cur,
+                "suspect": kin_cand,
+                "change": False,
+                "kinematic_hazard": kin_hazard,
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        # Stationary-head covert attention confirmation via clean neural LLR
+        best_other = int(np.argmax(self.llr))
+        if (
+            best_other != cur
+            and self.hops_since_switch >= self.cfg.dwell_hops
+            and self.llr[best_other] >= self.cfg.slow_confirm_llr_thresh
+            and (sqi_val >= 0.35 or (vad_vec is not None and vad_vec[best_other] >= self.cfg.min_switch_vad))
+        ):
+            self.current_candidate = best_other
+            self.proposed_candidate = None
+            self.suspect_hops = 0
+            self.hops_since_switch = 0
+            self.llr[:] = 0.0
+            self.state = TransitionState.CONFIRMED
+            return {
+                "state": self.state.name,
+                "selected": best_other,
+                "suspect": best_other,
+                "change": True,
+                "kinematic_hazard": 0.5,
+                "vetoed": False,
+                "used_eog_fallback": not using_optical,
+            }
+
+        self.state = TransitionState.STEADY
+        return {
+            "state": self.state.name,
+            "selected": cur,
+            "suspect": cur,
+            "change": False,
+            "kinematic_hazard": 0.0,
+            "vetoed": False,
+            "used_eog_fallback": not using_optical,
+        }

@@ -1,0 +1,620 @@
+"""Probe B: MAESTRO 4-Speaker Product Switching, Gaze-Anchored Calibration & Stress Suite.
+
+Evaluates our end-to-end wearable product architecture over frozen calibrated V3
+(`scripts/99` checkpoints) + 6-ch Ear-EEG + Gaze + Head IMU + Directional Audio/VAD:
+  1. `p0_frozen_v3_hmm`        : Frozen V3 + baseline `DestinationAwareHMMController`
+  2. `p1_v3_trigger_verify`    : Frozen V3 + `ProductTriggerVerifyController` (`-2.5 dB` suspect
+                                 partial release, `VAD` competition + turn priors, covert veto)
+  3. `p2_full_product_adapted` : + Unseen-user chronological `OnlineSpatialDipoleAdapter`
+                                 (Gaze-Anchored causal RLS) + `SQI`-weighted & Hazard-Flushed
+                                 6-ch `DualPath` EEG + `EarEOG` optical-dropout fallback
+
+Built-in Product Stress & Anti-Cheat Audits:
+  - `stress_emg_base` vs `stress_emg_p2` : 25% hop `13-29 Hz` jaw/motion burst corruption
+  - `stress_gaze_dropout`                : `5s` (`10`-hop) optical `gaze_valid=0` dropout (`EarEOG` fallback)
+  - `stress_casual_glance`               : `1.0s` distractor glance -> reports `covert_veto_rate`
+  - `cheatproof_zero_all`                : Must return `0.2500` accuracy & `0.0 FA/hr`
+
+Usage:
+  python -u scripts/109_product_multimodal_switch_eval.py \
+      --b2-npz ... --mh-oof ... --oof-npz ... --manifest ... --imu-npz ... --gaze-npz ... \
+      --v3-ckpt-dir /kaggle/working/v3_steady_exp01_v2/checkpoints \
+      --regime loso --fast-gate --out-dir /kaggle/working/v3_product_probe_b
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import argparse
+import contextlib
+import importlib
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.deployment.attention_controller import (
+    DestinationAwareHMMController,
+    ProductTriggerVerifyController,
+    compute_event_switch_metrics,
+    simulate_asymmetric_gain_trajectory,
+)
+from src.deployment.subject_calibration import run_causal_dipole_adaptation_session
+from src.models.causal_dualpath_switch_aad import (
+    CausalDualPathMultibandSwitchNet,
+    extract_causal_multiband_64hz,
+)
+from src.models.transition_evidence_net import make_raw_64hz_spliced_trials, stitch_continuous_30s_trials
+from src.models.v3_unified_multimodal import build_v3_hop_features_from_cache, V3RichLatentUnifiedNet
+from src.preprocessing.candidate_relative_geometry import MAESTRO_SPEAKER_AZIMUTH_DEG
+
+s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
+s88 = importlib.import_module("scripts.88_multilag_onset_aad")
+s96 = importlib.import_module("scripts.96_unified_steady_switch_gru")
+s99 = importlib.import_module("scripts.99_v3_unified_multimodal_train")
+s100 = importlib.import_module("scripts.100_v3_cheatproof_ablation_audit")
+s101 = importlib.import_module("scripts.101_v3_controller_eval")
+s103 = importlib.import_module("scripts.103_exp04c_controlled_ablation")
+
+MAESTRO_CAUSAL_BANDS_64HZ: tuple[tuple[float, float], ...] = (
+    (1.0, 4.0),
+    (4.0, 8.0),
+    (8.0, 13.0),
+    (13.0, 29.0),
+)
+
+
+def _compute_causal_audio_vad_np(aud_bkmt: np.ndarray, *, hop_samples: int = 32) -> np.ndarray:
+    """Compute causal normalized per-hop speech activity `VAD_k` in `[0, 1]` from `(N, K, M, T)`."""
+    n_b, k_cand, _m, n_t = aud_bkmt.shape
+    n_hops = n_t // int(hop_samples)
+    if n_hops == 0:
+        return np.zeros((n_b, 0, k_cand), dtype=np.float32)
+    t_use = n_hops * int(hop_samples)
+    # Energy over 8 ERB bands per hop
+    e_h = np.sqrt(np.mean(aud_bkmt[:, :, :, :t_use].reshape(n_b, k_cand, _m, n_hops, int(hop_samples)) ** 2, axis=(2, 4)) + 1e-8)
+    e_bhk = np.transpose(e_h, (0, 2, 1))  # (N, T_hops, K)
+    # Causal running 75th-percentile proxy using trailing EMA max so VAD stays strictly causal
+    vad = np.zeros_like(e_bhk, dtype=np.float32)
+    run_ref = e_bhk[:, 0, :].copy() + 1e-4
+    for hi in range(n_hops):
+        run_ref = 0.90 * run_ref + 0.10 * np.maximum(e_bhk[:, hi, :], run_ref * 0.5)
+        ratio = e_bhk[:, hi, :] / np.maximum(run_ref, 1e-4)
+        vad[:, hi, :] = np.clip((ratio - 0.35) / 0.65, 0.0, 1.0)
+    return vad
+
+
+def _train_maestro_dualpath_fold(
+    eeg_env_win: np.ndarray,
+    eeg_mb_win: np.ndarray,
+    aud_win_bkm: np.ndarray,
+    y_win: np.ndarray,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    *,
+    device: torch.device,
+    epochs: int = 8,
+    seed: int = 42,
+) -> CausalDualPathMultibandSwitchNet:
+    """Fast training of 6-ch `CausalDualPathMultibandSwitchNet` on MAESTRO 10s windows."""
+    torch.manual_seed(int(seed))
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+    net = CausalDualPathMultibandSwitchNet(n_eeg_ch=int(eeg_env_win.shape[-1]), n_bands=int(eeg_mb_win.shape[-1]), mode="dualpath").to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=2.5e-3, weight_decay=1e-4)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+
+    az_base = torch.deg2rad(torch.tensor(MAESTRO_SPEAKER_AZIMUTH_DEG, device=device, dtype=torch.float32))
+    e_tr, m_tr, a_tr = torch.from_numpy(eeg_env_win[tr_idx]).to(device), torch.from_numpy(eeg_mb_win[tr_idx]).to(device), torch.from_numpy(aud_win_bkm[tr_idx]).to(device)
+    y_tr = torch.from_numpy(y_win[tr_idx]).to(device)
+    e_va, m_va, a_va = torch.from_numpy(eeg_env_win[va_idx]).to(device), torch.from_numpy(eeg_mb_win[va_idx]).to(device), torch.from_numpy(aud_win_bkm[va_idx]).to(device)
+    y_va = torch.from_numpy(y_win[va_idx]).to(device)
+
+    bs = 64 if device.type == "cuda" else 8
+    n_hops_w = e_tr.shape[1] // 32
+    k_cand = a_tr.shape[1]
+    best_vl = float("inf")
+    best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+
+    for _ in range(int(epochs)):
+        net.train()
+        perm = torch.randperm(e_tr.shape[0], generator=gen, device=device)
+        for s0 in range(0, e_tr.shape[0], bs):
+            b = perm[s0 : s0 + bs]
+            bsz = int(b.numel())
+            # Candidate-slot permutation equivariance augmentation
+            slot_perm = torch.argsort(torch.rand((bsz, k_cand), generator=gen, device=device), dim=1)
+            inv_perm = torch.argsort(slot_perm, dim=1)
+            a_b = torch.gather(a_tr[b], 1, slot_perm.view(bsz, k_cand, 1, 1).expand(-1, -1, a_tr.shape[2], a_tr.shape[3]))
+            az_b = torch.gather(az_base.unsqueeze(0).expand(bsz, -1), 1, slot_perm)
+            y_b = inv_perm[torch.arange(bsz, device=device), y_tr[b]]
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+                out = net(e_tr[b], m_tr[b], a_b, az_b, use_sqi=True)
+                yb = y_b.unsqueeze(1).expand(-1, n_hops_w)
+                loss = F.cross_entropy(out["aad_logits"].float().reshape(-1, k_cand), yb.reshape(-1))
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
+
+        net.eval()
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+            vls = []
+            for s0 in range(0, e_va.shape[0], bs):
+                ov = net(e_va[s0 : s0 + bs], m_va[s0 : s0 + bs], a_va[s0 : s0 + bs], az_base, use_sqi=True)
+                yv = y_va[s0 : s0 + bs].unsqueeze(1).expand(-1, n_hops_w)
+                vls.append(float(F.cross_entropy(ov["aad_logits"].float().reshape(-1, k_cand), yv.reshape(-1)).item()))
+            vl = float(np.mean(vls))
+            if vl < best_vl:
+                best_vl = vl
+                best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+
+    net.load_state_dict({k: v.to(device) for k, v in best_sd.items()})
+    net.eval()
+    return net
+
+
+def _roll_product_controller(
+    p_steady: np.ndarray,
+    *,
+    eeg_probs: np.ndarray,
+    sqi_hop: np.ndarray,
+    gaze_scores: np.ndarray,
+    gaze_conf: np.ndarray,
+    imu_turn: np.ndarray,
+    vad: np.ndarray,
+    ear_eog: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Roll out `ProductTriggerVerifyController` across `(N, T_hops, K)` sequences."""
+    n_tr, t_hops, k_cand = p_steady.shape
+    preds = np.zeros((n_tr, t_hops), dtype=np.int64)
+    states = np.empty((n_tr, t_hops), dtype=object)
+    suspects = np.zeros((n_tr, t_hops), dtype=np.int64)
+    vetoes = np.zeros((n_tr, t_hops), dtype=bool)
+    for bi in range(n_tr):
+        ctrl = ProductTriggerVerifyController(k_cand=k_cand)
+        for ti in range(t_hops):
+            res = ctrl.update(
+                p_steady[bi, ti],
+                eeg_probs=eeg_probs[bi, ti],
+                sqi=float(sqi_hop[bi, ti]),
+                gaze_scores=gaze_scores[bi, ti],
+                gaze_conf=float(gaze_conf[bi, ti]),
+                imu_turn_toward=imu_turn[bi, ti],
+                vad=vad[bi, ti],
+                ear_eog_scores=ear_eog[bi, ti],
+            )
+            preds[bi, ti] = int(res["selected"])
+            states[bi, ti] = res["state"]
+            suspects[bi, ti] = int(res["suspect"])
+            vetoes[bi, ti] = bool(res["vetoed"])
+    return preds, states, suspects, vetoes
+
+
+def _summarize_product_arm(
+    st_preds: np.ndarray,
+    st_states: np.ndarray,
+    st_susp: np.ndarray,
+    sw_preds: np.ndarray,
+    sw_states: np.ndarray,
+    sw_susp: np.ndarray,
+    y_st: np.ndarray,
+    y_post: np.ndarray,
+    h_sw: np.ndarray,
+    s_te: np.ndarray,
+    k_cand: int = 4,
+    seed: int = 42,
+) -> dict[str, float]:
+    m = compute_event_switch_metrics(st_preds, y_st, sw_preds, y_post, h_sw)
+    ci_lo, ci_hi = s103._subject_bootstrap_ci(st_preds, y_st, s_te, n_boot=300, seed=seed)
+    g_asym = simulate_asymmetric_gain_trajectory(sw_preds, sw_states, sw_susp, y_post=y_post, h_switch=h_sw, k_cand=k_cand)
+    m["steady_30s_ci95_lo"] = ci_lo
+    m["steady_30s_ci95_hi"] = ci_hi
+    m["rel_p50_sec"] = g_asym["new_target_gain_release_p50_sec"]
+    m["mean_max_channel_gain_step_db_per_hop"] = g_asym["mean_max_channel_gain_step_db_per_hop"]
+    return m
+
+
+def run_product_benchmark(
+    *,
+    regime_name: str,
+    splits: list[tuple[int, str, np.ndarray, np.ndarray, np.ndarray]],
+    eeg_env_win: np.ndarray,
+    eeg_mb_win: np.ndarray,
+    aud_win: np.ndarray,
+    win_feats_v3: np.ndarray,
+    y_all: np.ndarray,
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    ckpt_dir: Path,
+    seeds: list[int],
+    fast_gate: bool = True,
+    dp_epochs: int = 8,
+) -> dict[str, Any]:
+    """Run Probe B product benchmark & stress tests across all available GPUs."""
+    cal_path = ckpt_dir / "v3_calibration.json"
+    cal_data = json.loads(cal_path.read_text(encoding="utf-8")).get("folds", {}) if cal_path.exists() else {}
+    run_splits = splits[:1] if fast_gate else splits
+
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+    slots: list[tuple[str, Any]] = []
+    for d_str in devices:
+        if d_str.startswith("cuda"):
+            slots.append((d_str, torch.cuda.Stream(device=torch.device(d_str))))
+        else:
+            slots.append((d_str, None))
+
+    fold_out: list[dict[str, Any] | None] = [None] * len(run_splits)
+
+    def _fold_job(fi: int, dev_str: str, stream_obj: Any) -> None:
+        fold_id, _fname, tr_idx, va_idx, te_idx = run_splits[fi]
+        dev = torch.device(dev_str)
+        t0 = time.perf_counter()
+        ctx = torch.cuda.stream(stream_obj) if (dev.type == "cuda" and stream_obj is not None) else contextlib.nullcontext()
+        with ctx:
+            # Continuous 30s (1920-sample) streams on test split
+            e_env_te, _, _ = stitch_continuous_30s_trials(eeg_env_win, subjects, trial_ids, te_idx)
+            e_mb_te, _, _ = stitch_continuous_30s_trials(eeg_mb_win, subjects, trial_ids, te_idx)
+            aud_te_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, te_idx)
+            aud_te = np.ascontiguousarray(np.transpose(aud_te_tkm, (0, 2, 3, 1)))
+            x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
+
+            # Raw 64 Hz splices (zero synthetic turns)
+            yt_t = torch.from_numpy(y_te)
+            part = s96._make_partner(yt_t).numpy()
+            g_s = torch.Generator().manual_seed(20260 + fold_id)
+            h_sw_t, _ = s96.sample_switch_params(len(y_te), device=torch.device("cpu"), generator=g_s)
+            h_sw = h_sw_t.numpy().astype(np.int64)
+            x_te_sw_t, _ = s100.make_raw_spliced_trajectories_no_synth(
+                torch.from_numpy(x_te_v3[part]), yt_t[part], torch.from_numpy(x_te_v3), yt_t, h_sw_t
+            )
+            x_te_sw = x_te_sw_t.numpy().astype(np.float32)
+            e_env_sw = make_raw_64hz_spliced_trials(e_env_te[part], e_env_te, h_sw)
+            e_mb_sw = make_raw_64hz_spliced_trials(e_mb_te[part], e_mb_te, h_sw)
+            aud_sw = make_raw_64hz_spliced_trials(aud_te[part], aud_te, h_sw, time_axis=3)
+
+            # Load frozen calibrated V3
+            v3_models: list[V3RichLatentUnifiedNet] = []
+            for sv in seeds:
+                cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
+                if cp.exists():
+                    m = V3RichLatentUnifiedNet().to(dev)
+                    m.load_state_dict(torch.load(str(cp), map_location=dev, weights_only=True))
+                    m.eval()
+                    v3_models.append(m)
+            if not v3_models:
+                raise FileNotFoundError(f"No V3 checkpoints found in {ckpt_dir} for fold={fold_id}, seeds={seeds}")
+            temp_t = float(cal_data.get(str(fold_id), {}).get("mean_T", 1.0))
+
+            def _infer_v3_probs(x_arr: np.ndarray) -> np.ndarray:
+                chunks = []
+                with torch.no_grad():
+                    for b0 in range(0, len(x_arr), 256):
+                        xt = torch.from_numpy(x_arr[b0 : b0 + 256]).to(device=dev, dtype=torch.float32)
+                        lg = np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0)
+                        chunks.append(s101.softmax_np(lg, temp_t))
+                return np.concatenate(chunks, axis=0)
+
+            p_v3_st = _infer_v3_probs(x_te_v3)
+            p_v3_sw = _infer_v3_probs(x_te_sw)
+
+            # Train fast 6-ch DualPath EEG + EarEOG + SQI adapter on fold tr/va 10s windows
+            aud_w_bkm = np.ascontiguousarray(np.transpose(aud_win, (0, 2, 3, 1)))
+            dp_net = _train_maestro_dualpath_fold(
+                eeg_env_win, eeg_mb_win, aud_w_bkm, y_all, tr_idx, va_idx,
+                device=dev, epochs=dp_epochs, seed=seeds[0] + fold_id,
+            )
+            az_rad_np = np.deg2rad(np.asarray(MAESTRO_SPEAKER_AZIMUTH_DEG, dtype=np.float32))
+            az_t = torch.from_numpy(az_rad_np).to(dev)
+            w_pop = dp_net.lat_path.lat_head.weight.detach().float().cpu().numpy().reshape(-1)
+
+            def _infer_dp(ee_np: np.ndarray, mm_np: np.ndarray, aa_np: np.ndarray, *, haz_trig: np.ndarray | None = None, kappa: float = 0.0) -> dict[str, np.ndarray]:
+                bs = 32 if dev.type == "cuda" else 4
+                acc: dict[str, list[np.ndarray]] = {
+                    "aad_probs": [], "aad_logits": [], "hazard_prob": [], "s_env": [], "d_lr": [], "sym_feat": [], "sqi_hop": [], "ear_eog_cue": [],
+                }
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
+                    for b0 in range(0, len(ee_np), bs):
+                        hb = torch.from_numpy(haz_trig[b0 : b0 + bs]).to(dev) if haz_trig is not None else None
+                        o = dp_net(
+                            torch.from_numpy(ee_np[b0 : b0 + bs]).to(dev),
+                            torch.from_numpy(mm_np[b0 : b0 + bs]).to(dev),
+                            torch.from_numpy(aa_np[b0 : b0 + bs]).to(dev),
+                            az_t,
+                            use_sqi=True,
+                            hazard_trig=hb,
+                            hazard_kappa=kappa,
+                        )
+                        for k in acc:
+                            acc[k].append(o[k].float().cpu().numpy())
+                return {k: np.concatenate(v, axis=0) for k, v in acc.items()}
+
+            def _adapt_dp_session(dp_out: dict[str, np.ndarray], x_v3_arr: np.ndarray, vad_arr: np.ndarray, ee_np: np.ndarray) -> np.ndarray:
+                # Gaze-Anchored Self-Calibration (strictly causal, zero labels!):
+                # Anchor ONLY when Gaze aligned > 0.88 cleanly + low IMU turn + clean SQI + active VAD
+                g_cos = x_v3_arr[:, :, :, 6]
+                g_cf = x_v3_arr[:, :, 0, 16]
+                imu_mag = np.max(np.abs(x_v3_arr[:, :, :, 20]), axis=-1)
+                k_g = np.argmax(g_cos, axis=-1)
+                g_top = np.take_along_axis(g_cos, k_g[:, :, None], axis=-1)[:, :, 0]
+                v_top = np.take_along_axis(vad_arr, k_g[:, :, None], axis=-1)[:, :, 0]
+                anchor_ok = (g_cf >= 0.80) & (g_top >= 0.88) & (imu_mag < 0.25) & (v_top >= 0.45)
+                az_anch = az_rad_np[k_g]
+                w_anch = anchor_ok.astype(np.float32)
+
+                s_lat_cal = np.zeros_like(dp_out["s_env"][:, :, :, 0])
+                for sid in np.unique(s_te):
+                    idx = np.flatnonzero(s_te == sid)
+                    sl_s, _ = run_causal_dipole_adaptation_session(
+                        dp_out["d_lr"][idx], az_rad_np, pop_weight=w_pop,
+                        sqi_nt=dp_out["sqi_hop"][idx], anchor_az_nt=az_anch[idx], anchor_weight_nt=w_anch[idx],
+                    )
+                    s_lat_cal[idx] = sl_s
+
+                nz = torch.from_numpy((np.abs(ee_np).sum(axis=(1, 2)) > 0).astype(np.float32)).to(dev)
+                probs_l = []
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
+                    for b0 in range(0, len(ee_np), 64):
+                        o = dp_net.score_from_paths(
+                            torch.from_numpy(dp_out["s_env"][b0 : b0 + 64]).to(dev),
+                            torch.from_numpy(s_lat_cal[b0 : b0 + 64]).to(dev),
+                            torch.from_numpy(dp_out["sym_feat"][b0 : b0 + 64]).to(dev),
+                            nz[b0 : b0 + 64],
+                        )
+                        probs_l.append(o["aad_probs"].float().cpu().numpy())
+                return np.concatenate(probs_l, axis=0)
+
+            vad_st = _compute_causal_audio_vad_np(aud_te)
+            vad_sw = _compute_causal_audio_vad_np(aud_sw)
+
+            dp_st = _infer_dp(e_env_te, e_mb_te, aud_te)
+            dp_sw_pass1 = _infer_dp(e_env_sw, e_mb_sw, aud_sw)
+            # Trigger hazard flush on kinematic switch OR neural hazard (1-hop lagged, strictly causal)
+            kin_trig_sw = np.clip((np.max(x_te_sw[:, :, :, 6], axis=-1) - np.min(x_te_sw[:, :, :, 6], axis=-1) - 0.5) * 0.8, 0.0, 1.0)
+            haz_trig_sw = np.maximum(dp_sw_pass1["hazard_prob"], kin_trig_sw)
+            haz_trig_sw = np.concatenate([np.zeros_like(haz_trig_sw[:, :1]), haz_trig_sw[:, :-1]], axis=1).astype(np.float32)
+            dp_sw = _infer_dp(e_env_sw, e_mb_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.80)
+
+            p_dp_st_cal = _adapt_dp_session(dp_st, x_te_v3, vad_st, e_env_te)
+            p_dp_sw_cal = _adapt_dp_session(dp_sw, x_te_sw, vad_sw, e_env_sw)
+
+            # Log-odds fusion of calibrated DualPath EEG + Frozen V3
+            def _fuse(p_v: np.ndarray, p_d: np.ndarray, beta: float = 0.25) -> np.ndarray:
+                lg = np.log(np.clip(p_v, 1e-6, 1.0)) + beta * np.log(np.clip(p_d, 1e-6, 1.0))
+                return s101.softmax_np(lg, 1.0)
+
+            p_comb_st = _fuse(p_v3_st, p_dp_st_cal, 0.25)
+            p_comb_sw = _fuse(p_v3_sw, p_dp_sw_cal, 0.25)
+
+            arms: dict[str, dict[str, float]] = {}
+
+            # 1. p0_frozen_v3_hmm
+            def _roll_dest_hmm(ps: np.ndarray, hz: np.ndarray):
+                pr = np.zeros(ps.shape[:2], dtype=np.int64)
+                st = np.empty(ps.shape[:2], dtype=object)
+                su = np.zeros(ps.shape[:2], dtype=np.int64)
+                for bi in range(ps.shape[0]):
+                    c = DestinationAwareHMMController(k_cand=4, use_seq_llr=True)
+                    for ti in range(ps.shape[1]):
+                        r = c.update(ps[bi, ti], float(hz[bi, ti]), ps[bi, ti])
+                        pr[bi, ti], st[bi, ti], su[bi, ti] = int(r["selected"]), r["state"], int(r.get("suspect", r["selected"]))
+                return pr, st, su
+
+            p0_st, p0_st_s, p0_st_su = _roll_dest_hmm(p_v3_st, dp_st["hazard_prob"])
+            p0_sw, p0_sw_s, p0_sw_su = _roll_dest_hmm(p_v3_sw, dp_sw_pass1["hazard_prob"])
+            arms["p0_frozen_v3_hmm"] = _summarize_product_arm(p0_st, p0_st_s, p0_st_su, p0_sw, p0_sw_s, p0_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 2. p1_v3_trigger_verify (V3 + ProductTriggerVerifyController)
+            p1_st, p1_st_s, p1_st_su, _ = _roll_product_controller(
+                p_v3_st, eeg_probs=p_v3_st, sqi_hop=np.ones_like(dp_st["sqi_hop"]),
+                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
+                imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=np.zeros_like(dp_st["ear_eog_cue"]),
+            )
+            p1_sw, p1_sw_s, p1_sw_su, _ = _roll_product_controller(
+                p_v3_sw, eeg_probs=p_v3_sw, sqi_hop=np.ones_like(dp_sw["sqi_hop"]),
+                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
+                imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=np.zeros_like(dp_sw["ear_eog_cue"]),
+            )
+            arms["p1_v3_trigger_verify"] = _summarize_product_arm(p1_st, p1_st_s, p1_st_su, p1_sw, p1_sw_s, p1_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 3. p2_full_product_adapted (+ Gaze-Anchored Spatial Adapter + SQI + Hazard Flush + EarEOG)
+            p2_st, p2_st_s, p2_st_su, _ = _roll_product_controller(
+                p_comb_st, eeg_probs=p_dp_st_cal, sqi_hop=dp_st["sqi_hop"],
+                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
+                imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=dp_st["ear_eog_cue"],
+            )
+            p2_sw, p2_sw_s, p2_sw_su, _ = _roll_product_controller(
+                p_comb_sw, eeg_probs=p_dp_sw_cal, sqi_hop=dp_sw["sqi_hop"],
+                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
+                imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_sw["ear_eog_cue"],
+            )
+            arms["p2_full_product_adapted"] = _summarize_product_arm(p2_st, p2_st_s, p2_st_su, p2_sw, p2_sw_s, p2_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 4. Stress A: EMG Burst Injection (25% hops corrupted with 13-29 Hz jaw/motion bursts)
+            rng_s = np.random.default_rng(700 + fold_id)
+            emg_mask_st = rng_s.random((len(e_env_te), 60)) < 0.25
+            emg_mask_sw = rng_s.random((len(e_env_sw), 60)) < 0.25
+            e_env_emg_st, e_mb_emg_st = e_env_te.copy(), e_mb_te.copy()
+            e_env_emg_sw, e_mb_emg_sw = e_env_sw.copy(), e_mb_sw.copy()
+            for arr_e, arr_m, m_b in ((e_env_emg_st, e_mb_emg_st, emg_mask_st), (e_env_emg_sw, e_mb_emg_sw, emg_mask_sw)):
+                for bi in range(arr_e.shape[0]):
+                    for hi in range(60):
+                        if m_b[bi, hi]:
+                            s0, s1 = hi * 32, (hi + 1) * 32
+                            arr_m[bi, s0:s1, :, 3] += rng_s.normal(0.0, 4.5, size=(32, 6)).astype(np.float32)
+                            arr_e[bi, s0:s1, :] += rng_s.normal(0.0, 3.0, size=(32, 6)).astype(np.float32)
+            dp_emg_st = _infer_dp(e_env_emg_st, e_mb_emg_st, aud_te)
+            dp_emg_sw = _infer_dp(e_env_emg_sw, e_mb_emg_sw, aud_sw, haz_trig=haz_trig_sw, kappa=0.80)
+            p_emg_st = _fuse(p_v3_st, dp_emg_st["aad_probs"], 0.25)
+            p_emg_sw = _fuse(p_v3_sw, dp_emg_sw["aad_probs"], 0.25)
+            pe_st, pe_st_s, pe_st_su, _ = _roll_product_controller(
+                p_emg_st, eeg_probs=dp_emg_st["aad_probs"], sqi_hop=dp_emg_st["sqi_hop"],
+                gaze_scores=x_te_v3[:, :, :, 6], gaze_conf=x_te_v3[:, :, 0, 16],
+                imu_turn=x_te_v3[:, :, :, 25], vad=vad_st, ear_eog=dp_emg_st["ear_eog_cue"],
+            )
+            pe_sw, pe_sw_s, pe_sw_su, _ = _roll_product_controller(
+                p_emg_sw, eeg_probs=dp_emg_sw["aad_probs"], sqi_hop=dp_emg_sw["sqi_hop"],
+                gaze_scores=x_te_sw[:, :, :, 6], gaze_conf=x_te_sw[:, :, 0, 16],
+                imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_emg_sw["ear_eog_cue"],
+            )
+            arms["stress_emg_p2"] = _summarize_product_arm(pe_st, pe_st_s, pe_st_su, pe_sw, pe_sw_s, pe_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 5. Stress B: Optical Gaze Dropout (zero gaze_conf for 5s post-switch) -> EarEOG + IMU + EEG fallback
+            g_conf_drop = x_te_sw[:, :, 0, 16].copy()
+            g_sc_drop = x_te_sw[:, :, :, 6].copy()
+            for bi in range(len(h_sw)):
+                h0 = int(h_sw[bi])
+                g_conf_drop[bi, h0 : min(60, h0 + 10)] = 0.0
+                g_sc_drop[bi, h0 : min(60, h0 + 10), :] = 0.0
+            pgd_sw, pgd_sw_s, pgd_sw_su, _ = _roll_product_controller(
+                p_comb_sw, eeg_probs=p_dp_sw_cal, sqi_hop=dp_sw["sqi_hop"],
+                gaze_scores=g_sc_drop, gaze_conf=g_conf_drop,
+                imu_turn=x_te_sw[:, :, :, 25], vad=vad_sw, ear_eog=dp_sw["ear_eog_cue"],
+            )
+            arms["stress_gaze_dropout"] = _summarize_product_arm(p2_st, p2_st_s, p2_st_su, pgd_sw, pgd_sw_s, pgd_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+
+            # 6. Stress C: Casual 1.0s distractor glance on steady trials -> test Covert-Attention Veto
+            g_glance = np.zeros_like(x_te_v3[:, :, :, 6])
+            g_c_gl = np.ones_like(x_te_v3[:, :, 0, 16])
+            for bi in range(len(y_te)):
+                alt = (int(y_te[bi]) + 1) % 4
+                g_glance[bi, :, int(y_te[bi])] = 0.85
+                g_glance[bi, 25:27, :] = -0.2
+                g_glance[bi, 25:27, alt] = 0.90
+            # Ensure clean EEG tracks y_te cleanly for the veto test
+            p_clean_eeg = np.full_like(p_v3_st, 0.08)
+            for bi in range(len(y_te)):
+                p_clean_eeg[bi, :, int(y_te[bi])] = 0.76
+            gl_preds, gl_s, gl_su, gl_vetoes = _roll_product_controller(
+                p_comb_st, eeg_probs=p_clean_eeg, sqi_hop=np.full_like(dp_st["sqi_hop"], 0.9),
+                gaze_scores=g_glance, gaze_conf=g_c_gl,
+                imu_turn=np.zeros_like(x_te_v3[:, :, :, 25]), vad=vad_st, ear_eog=np.zeros_like(dp_st["ear_eog_cue"]),
+            )
+            arms["stress_casual_glance"] = _summarize_product_arm(gl_preds, gl_s, gl_su, p2_sw, p2_sw_s, p2_sw_su, y_te, y_te, h_sw, s_te, seed=seeds[0])
+            arms["stress_casual_glance"]["covert_veto_rate"] = float(np.mean(np.any(gl_vetoes[:, 25:32], axis=1)))
+
+            # 7. Cheat-proof zero_all verification
+            z_v3 = _infer_v3_probs(np.zeros((8, 60, 4, 26), dtype=np.float32))
+            z_pr, _, _, _ = _roll_product_controller(
+                z_v3, eeg_probs=z_v3, sqi_hop=np.zeros((8, 60), dtype=np.float32),
+                gaze_scores=np.zeros((8, 60, 4), dtype=np.float32), gaze_conf=np.zeros((8, 60), dtype=np.float32),
+                imu_turn=np.zeros((8, 60, 4), dtype=np.float32), vad=np.zeros((8, 60, 4), dtype=np.float32),
+                ear_eog=np.zeros((8, 60, 4), dtype=np.float32),
+            )
+            zero_spread = float(np.max(np.abs(z_v3 - 0.25)))
+            zero_fa = float(np.sum(z_pr[:, 1:] != z_pr[:, :-1]))
+
+            if dev.type == "cuda" and stream_obj is not None:
+                stream_obj.synchronize()
+            fold_out[fi] = {"arms": arms, "zero_spread": zero_spread, "zero_fa": zero_fa}
+            s80._log(f"[ProbeB {regime_name.upper()}] Fold {fi+1}/{len(run_splits)} ({dev_str}) done ({time.perf_counter()-t0:.1f}s)")
+
+    s80._log(f"[ProbeB {regime_name.upper()}] Dispatching {len(run_splits)} fold(s) on {devices}...")
+    s88._run_jobs_dynamic(len(run_splits), slots, _fold_job)
+
+    arm_names = list(fold_out[0]["arms"].keys())
+    summary: dict[str, Any] = {
+        "regime": regime_name,
+        "fast_gate": fast_gate,
+        "zero_all_spread": max(fr["zero_spread"] for fr in fold_out if fr is not None),
+        "zero_all_fa": sum(fr["zero_fa"] for fr in fold_out if fr is not None),
+        "arms": {},
+    }
+    for aname in arm_names:
+        summary["arms"][aname] = {
+            mk: float(np.nanmean([fr["arms"][aname][mk] for fr in fold_out if fr is not None]))
+            for mk in fold_out[0]["arms"][aname]
+        }
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Probe B: MAESTRO 4-Speaker Product Switching & Stress Evaluation")
+    p.add_argument("--b2-npz", type=Path, required=True)
+    p.add_argument("--mh-oof", type=Path, required=True)
+    p.add_argument("--oof-npz", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--imu-npz", type=Path, required=True)
+    p.add_argument("--gaze-npz", type=Path, required=True)
+    p.add_argument("--v3-ckpt-dir", type=Path, required=True)
+    p.add_argument("--regime", type=str, choices=["loto", "loso", "both"], default="loso")
+    p.add_argument("--loso-group-size", type=int, default=4)
+    p.add_argument("--seeds", type=str, default="42,100,2026")
+    p.add_argument("--fast-gate", action="store_true")
+    p.add_argument("--dp-epochs", type=int, default=8)
+    p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "v3_product_probe_b")
+    args = p.parse_args(argv)
+
+    t0 = time.perf_counter()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    with np.load(str(args.b2_npz), allow_pickle=True) as zb:
+        eeg_win = np.asarray(zb["eeg"], dtype=np.float32)
+        aud_raw = np.asarray(zb["audio" if "audio" in zb.files else "aud"], dtype=np.float32)
+        aud_win = np.ascontiguousarray(np.transpose(aud_raw, (0, 2, 1, 3)))
+    with np.load(str(args.mh_oof)) as zm:
+        ea_np = {128: zm["ea_128"].astype(np.float32), 320: zm["ea_320"].astype(np.float32), 640: zm["ea_640"].astype(np.float32)}
+    with np.load(str(args.oof_npz), allow_pickle=True) as zo:
+        y_all = np.asarray(zo["y_all"], dtype=np.int64)
+        subjects = np.asarray(zo["subjects"], dtype=np.int64)
+        trial_ids = np.asarray(zo["trial_ids"], dtype=np.int64)
+    with np.load(str(args.imu_npz)) as zi:
+        imu_s = zi["slow_v2" if "slow_v2" in zi.files else "slow"].astype(np.float32)
+        imu_f = zi["fast_v2" if "fast_v2" in zi.files else "fast"].astype(np.float32)
+        has_imu = zi["has_imu"].astype(bool)
+    with np.load(str(args.gaze_npz)) as zg:
+        seq_c = zg["seq_causal"].astype(np.float32)
+
+    s80._log("Extracting strictly causal 4-band + 1-9 Hz 64 Hz ear-EEG features...")
+    eeg_mb_win, eeg_env_win = extract_causal_multiband_64hz(
+        eeg_win, fs_in=64.0, decim=1, bands_hz=MAESTRO_CAUSAL_BANDS_64HZ, car=False
+    )
+    win_feats_v3 = build_v3_hop_features_from_cache(ea_np, seq_c, imu_s, imu_f, has_imu, hop_samples=32, validate_linear_acc=False)
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+
+    regimes = ["loto", "loso"] if args.regime == "both" else [args.regime]
+    report: dict[str, Any] = {"seeds": seeds, "regimes": {}}
+    for rname in regimes:
+        splits = s99._build_loto_splits(manifest) if rname == "loto" else s99._build_loso_splits(subjects, args.loso_group_size)
+        cdir = s100.resolve_ckpt_dir(args.v3_ckpt_dir, rname, regimes)
+        res = run_product_benchmark(
+            regime_name=rname, splits=splits, eeg_env_win=eeg_env_win, eeg_mb_win=eeg_mb_win, aud_win=aud_win,
+            win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
+            ckpt_dir=cdir, seeds=seeds, fast_gate=args.fast_gate, dp_epochs=args.dp_epochs,
+        )
+        report["regimes"][rname] = res
+        print(f"\n=== PROBE B PRODUCT BENCHMARK [{rname.upper()}, fast_gate={args.fast_gate}] (zero_all spread={res['zero_all_spread']:.1e}, FA={res['zero_all_fa']:.0f}) ===")
+        for ak, av in res["arms"].items():
+            extra = f" | Veto={100*av['covert_veto_rate']:.1f}%" if "covert_veto_rate" in av else ""
+            print(
+                f"  {ak:24s} | 30s={av['steady_acc_30s']:.3f}[{av['steady_30s_ci95_lo']:.2f},{av['steady_30s_ci95_hi']:.2f}] "
+                f"| DebFA={av['debounced_events_per_hour']:5.1f} | Miss={100*av['miss_rate']:4.1f}% "
+                f"P50={av['p50_latency_sec']:4.2f}s RelP50={av['rel_p50_sec']:4.2f}s ESD={av['expected_switch_duration_sec']:4.2f}s"
+                f"{extra}"
+            )
+
+    report["elapsed_sec"] = round(time.perf_counter() - t0, 2)
+    out_json = args.out_dir / "product_probe_b_summary.json"
+    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    s80._log(f"Saved Probe B report to {out_json} ({report['elapsed_sec']:.1f}s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

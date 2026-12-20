@@ -114,6 +114,92 @@ def extract_causal_multiband_64hz(
     return eeg_mb_64, eeg_env_64.astype(np.float32)
 
 
+def compute_causal_eeg_sqi(
+    eeg_env_btc: torch.Tensor,
+    eeg_mb_btcb: torch.Tensor,
+    *,
+    hop_samples: int = 32,
+    emg_ratio_thresh: float = 2.2,
+    amp_thresh: float = 3.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly prefix-causal EEG Signal Quality Index (`SQI_t` in `[0, 1]`).
+
+    Combines two real-time wearability checks without future leakage:
+      1. High-frequency EMG burst ratio (`13-30 Hz` band-3 energy vs `1-9 Hz` envelope energy)
+      2. Amplitude pop / slew artifact fraction (`|z| > amp_thresh` or `|diff(z)| > 2.5`)
+
+    Returns `(sqi_sample (B, T_64), sqi_hop (B, T_hops))` with exact `EEG == 0 -> 0.0`.
+    """
+    bsz, n_t, _ = eeg_env_btc.shape
+    device = eeg_env_btc.device
+    dtype = torch.float32
+    nz_sample = (eeg_env_btc.abs().sum(dim=-1) + eeg_mb_btcb.abs().sum(dim=(-1, -2))) > 0.0
+
+    with torch.no_grad():
+        hf_pow = (eeg_mb_btcb[:, :, :, 3].float() ** 2).mean(dim=-1)  # 13-30 Hz EMG/beta power
+        lf_pow = (eeg_env_btc.float() ** 2).mean(dim=-1) + 0.05
+        emg_ratio = hf_pow / lf_pow
+
+        amp_exc = (eeg_env_btc.float().abs() > float(amp_thresh)).float().mean(dim=-1)
+        dz = torch.zeros_like(eeg_env_btc.float())
+        dz[:, 1:, :] = (eeg_env_btc[:, 1:, :].float() - eeg_env_btc[:, :-1, :].float()).abs()
+        slew_exc = (dz > 2.5).float().mean(dim=-1)
+
+        # Clean z-scored EEG has emg_ratio ~ 1.0; only penalize excess high-freq EMG bursts & pops
+        emg_excess = ((emg_ratio - 1.10) / max(0.4, float(emg_ratio_thresh))).clamp(0.0, 5.0)
+        raw_pen = emg_excess * 0.70 + 1.8 * (amp_exc + slew_exc)
+        cs = F.pad(raw_pen.cumsum(dim=1), (1, 0))
+        idx_hi = torch.arange(1, n_t + 1, device=device)
+        idx_lo = (idx_hi - 16).clamp_min(0)
+        win_pen = (cs[:, idx_hi] - cs[:, idx_lo]) / (idx_hi - idx_lo).to(dtype).unsqueeze(0)
+
+        sqi_sample = torch.exp(-win_pen).clamp(0.05, 1.0)
+        sqi_sample = torch.where(nz_sample, sqi_sample, torch.zeros_like(sqi_sample))
+
+    n_hops = n_t // int(hop_samples)
+    if n_hops > 0:
+        t_use = n_hops * int(hop_samples)
+        sqi_hop = sqi_sample[:, :t_use].reshape(bsz, n_hops, int(hop_samples)).mean(dim=2)
+    else:
+        sqi_hop = sqi_sample.new_zeros((bsz, 0))
+    return sqi_sample.to(dtype), sqi_hop.to(dtype)
+
+
+def extract_ear_eog_saccade_cue(
+    eeg_mb_btcb: torch.Tensor,
+    cand_az_rad: torch.Tensor,
+    *,
+    hop_samples: int = 32,
+) -> dict[str, torch.Tensor]:
+    """Explicit `EarEOG` (`FC5 - FC6` `1-4 Hz`) horizontal saccade fallback cue.
+
+    Separated from cortical tracking for honest modality attribution (`GEMINI.md` Rule 1).
+    Used strictly as an eye-shift backup cue when optical eye tracking drops out.
+    """
+    bsz, n_t, n_ch, _ = eeg_mb_btcb.shape
+    n_hops = n_t // int(hop_samples)
+    k_cand = int(cand_az_rad.shape[-1])
+    if n_hops == 0:
+        z = eeg_mb_btcb.new_zeros((bsz, 0, k_cand))
+        return {"ear_eog_scores": z, "ear_eog_vel": eeg_mb_btcb.new_zeros((bsz, 0))}
+
+    t_use = n_hops * int(hop_samples)
+    half = max(1, n_ch // 2)
+    # Anterior near-ear pair: FC5 (ch 0) - FC6 (ch half) in band 0 (1-4 Hz)
+    eog_raw = eeg_mb_btcb[:, :t_use, 0, 0] - eeg_mb_btcb[:, :t_use, half, 0]
+    nz = (eeg_mb_btcb[:, :t_use].abs().sum(dim=(-1, -2)) > 0).to(eog_raw.dtype)
+    eog_hop = (eog_raw * nz).reshape(bsz, n_hops, int(hop_samples)).mean(dim=2)
+    eog_prev = torch.cat([eog_hop[:, :1], eog_hop[:, :-1]], dim=1)
+    eog_vel = eog_hop - eog_prev
+
+    sin_az = torch.sin(cand_az_rad.to(device=eog_hop.device, dtype=eog_hop.dtype))
+    if sin_az.ndim == 1:
+        sin_az = sin_az.unsqueeze(0).expand(bsz, -1)
+    scores = eog_vel.unsqueeze(-1) * sin_az.unsqueeze(1)
+    scores = scores - scores.mean(dim=-1, keepdim=True)
+    return {"ear_eog_scores": scores, "ear_eog_vel": eog_vel}
+
+
 class CausalMultiLagCouplingPath(nn.Module):
     """Strictly prefix-causal multi-lag (`0..187.5 ms`) Gammatone + Onset Pearson coupling."""
 
@@ -178,8 +264,17 @@ class CausalMultiLagCouplingPath(nn.Module):
         *,
         hop_samples: int = 32,
         horizons_64hz: tuple[int, ...] = DUALPATH_HORIZONS_64HZ,
+        sqi_sample: torch.Tensor | None = None,
+        hazard_trig: torch.Tensor | None = None,
+        hazard_kappa: float = 0.0,
     ) -> torch.Tensor:
-        """Return `(B, T_hops, K, H)` strictly causal multi-lag EEG-audio coupling logits."""
+        """Return `(B, T_hops, K, H)` strictly causal multi-lag EEG-audio coupling logits.
+
+        Supports optional per-sample `sqi_sample (B, T_64)` down-weighting of EMG/motion
+        bursts and hop-level `hazard_trig (B, T_hops)` adaptive forgetting
+        (`gamma_t = gamma_steady * (1 - hazard_kappa * hazard_trig)`), flushing pre-switch
+        EEG covariance rapidly at detected switches while keeping exact prefix causality.
+        """
         bsz, n_t, _ = eeg_btc.shape
         k_cand = aud_gam_bkmt.shape[1]
         n_hops = n_t // int(hop_samples)
@@ -187,61 +282,137 @@ class CausalMultiLagCouplingPath(nn.Module):
         if n_hops == 0 or n_h == 0:
             return eeg_btc.new_zeros((bsz, n_hops, k_cand, n_h))
 
-        starts_l, ends_l, valid_l = [], [], []
-        for h in range(n_hops):
-            t_end = (h + 1) * int(hop_samples)
-            hs, he, hv = [], [], []
-            for wlen in horizons_64hz:
-                s0 = max(0, t_end - int(wlen))
-                hs.append(s0)
-                he.append(t_end)
-                hv.append((t_end - s0) >= 16)
-            starts_l.append(hs)
-            ends_l.append(he)
-            valid_l.append(hv)
-
-        st_t = torch.tensor(starts_l, device=eeg_btc.device, dtype=torch.long)  # (T_hops, H)
-        en_t = torch.tensor(ends_l, device=eeg_btc.device, dtype=torch.long)
-        val_t = torch.tensor(valid_l, device=eeg_btc.device, dtype=torch.bool)
-        w_len_t = (en_t - st_t).clamp_min(1).to(torch.float64).view(1, 1, n_hops, n_h, 1)
-
         aud_ons = compute_prefix_causal_onsets(aud_gam_bkmt)
         inputs_map = {"gammatone": aud_gam_bkmt, "onset_flux": aud_ons}
         scores: dict[str, torch.Tensor] = {}
 
-        for name in ("gammatone", "onset_flux"):
-            b_enc, a_enc = self._encode_branch(name, eeg_btc, inputs_map[name])
-            lag_corrs = []
-            with torch.amp.autocast("cuda", enabled=False):
-                bf = b_enc.to(torch.float64)
-                pb = F.pad(bf.cumsum(dim=1), (0, 0, 1, 0))
-                pb2 = F.pad((bf * bf).cumsum(dim=1), (0, 0, 1, 0))
-                sb = (pb[:, en_t] - pb[:, st_t]).unsqueeze(1)    # (B, 1, T_hops, H, D)
-                sb2 = (pb2[:, en_t] - pb2[:, st_t]).unsqueeze(1)
-                nb = (sb2 - (sb * sb) / w_len_t).clamp_min(0.0).sqrt()
+        if sqi_sample is not None:
+            w_samp = sqi_sample.to(device=eeg_btc.device, dtype=torch.float64).clamp(0.05, 1.0)
+            nz_e = (eeg_btc.abs().sum(dim=-1) > 0).to(torch.float64)
+            w_samp = w_samp * nz_e
+        else:
+            w_samp = torch.ones((bsz, n_t), device=eeg_btc.device, dtype=torch.float64)
 
-                for lag in self.lags:
-                    af = a_enc.to(torch.float64)
-                    if lag > 0:
-                        af = F.pad(af, (0, 0, lag, 0))[:, :, :n_t, :]
-                    pa = F.pad(af.cumsum(dim=2), (0, 0, 1, 0))
-                    pa2 = F.pad((af * af).cumsum(dim=2), (0, 0, 1, 0))
-                    pba = F.pad((bf.unsqueeze(1) * af).cumsum(dim=2), (0, 0, 1, 0))
+        use_hazard_flush = (hazard_trig is not None) and (float(hazard_kappa) > 0.0) and (n_t == n_hops * int(hop_samples))
+        if not use_hazard_flush:
+            starts_l, ends_l, valid_l = [], [], []
+            for h in range(n_hops):
+                t_end = (h + 1) * int(hop_samples)
+                hs, he, hv = [], [], []
+                for wlen in horizons_64hz:
+                    s0 = max(0, t_end - int(wlen))
+                    hs.append(s0)
+                    he.append(t_end)
+                    hv.append((t_end - s0) >= 16)
+                starts_l.append(hs)
+                ends_l.append(he)
+                valid_l.append(hv)
 
-                    sa = pa[:, :, en_t] - pa[:, :, st_t]          # (B, K, T_hops, H, D)
-                    sa2 = pa2[:, :, en_t] - pa2[:, :, st_t]
-                    sba = pba[:, :, en_t] - pba[:, :, st_t]
-                    na = (sa2 - (sa * sa) / w_len_t).clamp_min(0.0).sqrt()
-                    cov = sba - (sb * sa) / w_len_t
-                    valid = (nb > 1e-4) & (na > 1e-4) & val_t.view(1, 1, n_hops, n_h, 1)
-                    c_lag = torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
-                    lag_corrs.append(c_lag)
+            st_t = torch.tensor(starts_l, device=eeg_btc.device, dtype=torch.long)  # (T_hops, H)
+            en_t = torch.tensor(ends_l, device=eeg_btc.device, dtype=torch.long)
+            val_t = torch.tensor(valid_l, device=eeg_btc.device, dtype=torch.bool)
+            pw = F.pad(w_samp.cumsum(dim=1), (1, 0))
+            w_len_t = (pw[:, en_t] - pw[:, st_t]).unsqueeze(1).unsqueeze(-1).clamp_min(1.0)  # (B, 1, T_hops, H, 1)
 
-            corr_all = torch.cat(lag_corrs, dim=-1)  # (B, K, T_hops, H, L*D)
-            corr_all = corr_all.permute(0, 2, 3, 1, 4).to(self.lag_ws[name].weight.dtype)  # (B, T_hops, H, K, L*D)
-            sr = self.lag_ws[name](corr_all).squeeze(-1) * self.log_taus[name].exp()
-            sr = sr - sr.mean(dim=-1, keepdim=True)
-            scores[name] = sr.permute(0, 1, 3, 2).contiguous()  # (B, T_hops, K, H)
+            for name in ("gammatone", "onset_flux"):
+                b_enc, a_enc = self._encode_branch(name, eeg_btc, inputs_map[name])
+                lag_corrs = []
+                with torch.amp.autocast("cuda", enabled=False):
+                    bf = b_enc.to(torch.float64)
+                    bw = bf * w_samp.unsqueeze(-1)
+                    pb = F.pad(bw.cumsum(dim=1), (0, 0, 1, 0))
+                    pb2 = F.pad((bw * bf).cumsum(dim=1), (0, 0, 1, 0))
+                    sb = (pb[:, en_t] - pb[:, st_t]).unsqueeze(1)    # (B, 1, T_hops, H, D)
+                    sb2 = (pb2[:, en_t] - pb2[:, st_t]).unsqueeze(1)
+                    nb = (sb2 - (sb * sb) / w_len_t).clamp_min(0.0).sqrt()
+
+                    for lag in self.lags:
+                        af = a_enc.to(torch.float64)
+                        if lag > 0:
+                            af = F.pad(af, (0, 0, lag, 0))[:, :, :n_t, :]
+                        aw = af * w_samp.unsqueeze(1).unsqueeze(-1)
+                        pa = F.pad(aw.cumsum(dim=2), (0, 0, 1, 0))
+                        pa2 = F.pad((aw * af).cumsum(dim=2), (0, 0, 1, 0))
+                        pba = F.pad((bw.unsqueeze(1) * af).cumsum(dim=2), (0, 0, 1, 0))
+
+                        sa = pa[:, :, en_t] - pa[:, :, st_t]          # (B, K, T_hops, H, D)
+                        sa2 = pa2[:, :, en_t] - pa2[:, :, st_t]
+                        sba = pba[:, :, en_t] - pba[:, :, st_t]
+                        na = (sa2 - (sa * sa) / w_len_t).clamp_min(0.0).sqrt()
+                        cov = sba - (sb * sa) / w_len_t
+                        valid = (nb > 1e-4) & (na > 1e-4) & val_t.view(1, 1, n_hops, n_h, 1) & (w_len_t > 2.0)
+                        c_lag = torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
+                        lag_corrs.append(c_lag)
+
+                corr_all = torch.cat(lag_corrs, dim=-1)
+                corr_all = corr_all.permute(0, 2, 3, 1, 4).to(self.lag_ws[name].weight.dtype)
+                sr = self.lag_ws[name](corr_all).squeeze(-1) * self.log_taus[name].exp()
+                sr = sr - sr.mean(dim=-1, keepdim=True)
+                scores[name] = sr.permute(0, 1, 3, 2).contiguous()
+        else:
+            # Vectorized per-hop sufficient stats + hazard-gated adaptive forgetting over T_hops
+            assert hazard_trig is not None
+            hz_bt = hazard_trig.to(device=eeg_btc.device, dtype=torch.float64).clamp(0.0, 1.0)
+            gammas_steady = [max(0.30, min(0.93, 1.0 - float(hop_samples) / max(float(w), float(hop_samples)))) for w in horizons_64hz]
+            g_bth = torch.tensor(gammas_steady, device=eeg_btc.device, dtype=torch.float64).view(1, 1, n_h) * (
+                1.0 - float(hazard_kappa) * hz_bt.unsqueeze(-1)
+            ).clamp(0.05, 1.0)
+
+            w_hop = w_samp.reshape(bsz, n_hops, int(hop_samples)).sum(dim=2)  # (B, T_hops)
+            # Leaky scalar denominator M_w: (B, T_hops, H)
+            mw_list = []
+            mw_cur = w_hop.new_zeros((bsz, n_h))
+            for hi in range(n_hops):
+                mw_cur = g_bth[:, hi, :] * mw_cur + w_hop[:, hi : hi + 1]
+                mw_list.append(mw_cur)
+            mw_bth = torch.stack(mw_list, dim=1).clamp_min(1.0)  # (B, T_hops, H)
+
+            def _decay_hops(chunk_b: torch.Tensor) -> torch.Tensor:
+                # chunk_b: (B, ..., T_hops, D) -> (B, ..., T_hops, H, D)
+                out_l = []
+                cur = chunk_b.new_zeros(chunk_b.shape[:-2] + (n_h, chunk_b.shape[-1]))
+                g_exp = g_bth.unsqueeze(1) if chunk_b.ndim == 4 else g_bth
+                for hi in range(n_hops):
+                    gh = g_exp[:, ..., hi : hi + 1, :].transpose(-1, -2) if g_exp.ndim == 4 else g_exp[:, hi : hi + 1, :].unsqueeze(-1)
+                    if chunk_b.ndim == 3:
+                        cur = g_bth[:, hi, :].unsqueeze(-1) * cur + chunk_b[:, hi : hi + 1, :]
+                    else:
+                        cur = g_bth[:, hi, :].view(bsz, 1, n_h, 1) * cur + chunk_b[:, :, hi : hi + 1, :]
+                    out_l.append(cur)
+                return torch.stack(out_l, dim=-3)
+
+            for name in ("gammatone", "onset_flux"):
+                b_enc, a_enc = self._encode_branch(name, eeg_btc, inputs_map[name])
+                lag_corrs = []
+                with torch.amp.autocast("cuda", enabled=False):
+                    bf = b_enc.to(torch.float64)
+                    bw = (bf * w_samp.unsqueeze(-1)).reshape(bsz, n_hops, int(hop_samples), -1)
+                    bf_h = bf.reshape(bsz, n_hops, int(hop_samples), -1)
+                    sb = _decay_hops(bw.sum(dim=2)).unsqueeze(1)         # (B, 1, T_hops, H, D)
+                    sb2 = _decay_hops((bw * bf_h).sum(dim=2)).unsqueeze(1)
+                    w_denom_b = mw_bth.view(bsz, 1, n_hops, n_h, 1)
+                    nb = (sb2 - (sb * sb) / w_denom_b).clamp_min(0.0).sqrt()
+
+                    for lag in self.lags:
+                        af = a_enc.to(torch.float64)
+                        if lag > 0:
+                            af = F.pad(af, (0, 0, lag, 0))[:, :, :n_t, :]
+                        aw = (af * w_samp.unsqueeze(1).unsqueeze(-1)).reshape(bsz, k_cand, n_hops, int(hop_samples), -1)
+                        af_h = af.reshape(bsz, k_cand, n_hops, int(hop_samples), -1)
+                        sa = _decay_hops(aw.sum(dim=3))                  # (B, K, T_hops, H, D)
+                        sa2 = _decay_hops((aw * af_h).sum(dim=3))
+                        sba = _decay_hops((bw.unsqueeze(1) * af_h).sum(dim=3))
+                        na = (sa2 - (sa * sa) / w_denom_b).clamp_min(0.0).sqrt()
+                        cov = sba - (sb * sa) / w_denom_b
+                        valid = (nb > 1e-4) & (na > 1e-4) & (w_denom_b > 2.0)
+                        c_lag = torch.where(valid, cov / ((nb + 1e-6) * (na + 1e-6)), torch.zeros_like(cov))
+                        lag_corrs.append(c_lag)
+
+                corr_all = torch.cat(lag_corrs, dim=-1)
+                corr_all = corr_all.permute(0, 2, 3, 1, 4).to(self.lag_ws[name].weight.dtype)
+                sr = self.lag_ws[name](corr_all).squeeze(-1) * self.log_taus[name].exp()
+                sr = sr - sr.mean(dim=-1, keepdim=True)
+                scores[name] = sr.permute(0, 1, 3, 2).contiguous()
 
         return self.gammatone_weight * scores["gammatone"] + self.onset_weight * scores["onset_flux"]
 
@@ -313,7 +484,7 @@ class BilateralMultibandPath(nn.Module):
         d_prev = torch.cat([d_abs[:, :1, :], d_abs[:, :-1, :]], dim=1)
         d_delta = (d_abs - d_prev).abs()
         sym_feat = torch.cat([s_lr, d_abs, d_delta], dim=-1)  # (B, T_hops, 3*D)
-        return {"s_lat": s_lat, "sym_feat": sym_feat, "lat_scalar": lat_scalar}
+        return {"s_lat": s_lat, "sym_feat": sym_feat, "lat_scalar": lat_scalar, "d_lr": d_lr}
 
 
 class CausalDualPathMultibandSwitchNet(nn.Module):
@@ -360,33 +531,15 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
         self.emb_head = nn.Linear(self.hidden_size, 16)
         self.crf_trans = nn.Parameter(torch.tensor([[1.5, -1.5], [-0.5, 1.5]], dtype=torch.float32))
 
-    def forward(
+    def score_from_paths(
         self,
-        eeg_env_btc: torch.Tensor,
-        eeg_mb_btcb: torch.Tensor,
-        aud_gam_bkmt: torch.Tensor,
-        cand_az_rad: torch.Tensor,
-        *,
-        hop_samples: int = 32,
-        band_mask: torch.Tensor | None = None,
+        s_env: torch.Tensor,
+        s_lat: torch.Tensor,
+        sym_feat: torch.Tensor,
+        eeg_nz: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        bsz, n_t, _ = eeg_env_btc.shape
-        k_cand = aud_gam_bkmt.shape[1]
-        n_hops = n_t // int(hop_samples)
-
-        if self.mode in ("env_only", "dualpath"):
-            s_env = self.env_path(eeg_env_btc, aud_gam_bkmt, hop_samples=hop_samples)  # (B, T_hops, K, 3)
-        else:
-            s_env = eeg_env_btc.new_zeros((bsz, n_hops, k_cand, 3))
-
-        if self.mode in ("lat_only", "dualpath"):
-            lat_out = self.lat_path(eeg_mb_btcb, cand_az_rad, hop_samples=hop_samples, band_mask=band_mask)
-            s_lat = lat_out["s_lat"]
-            sym_feat = lat_out["sym_feat"]
-        else:
-            s_lat = eeg_env_btc.new_zeros((bsz, n_hops, k_cand))
-            sym_feat = eeg_env_btc.new_zeros((bsz, n_hops, 3 * self.d_common))
-
+        """Compute downstream AAD & switch hazard outputs from pre-extracted dual paths."""
+        bsz, n_hops, k_cand, _ = s_env.shape
         s_lat_prev = torch.cat([s_lat[:, :1, :], s_lat[:, :-1, :]], dim=1)
         ds_lat = s_lat - s_lat_prev
         cand_feats = torch.cat([s_env, s_lat.unsqueeze(-1), ds_lat.unsqueeze(-1)], dim=-1)  # (B, T, K, 5)
@@ -399,9 +552,7 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
 
         aad_logits = self.aad_head(h_btkd).squeeze(-1)  # (B, T_hops, K)
         aad_logits = aad_logits - aad_logits.mean(dim=-1, keepdim=True)
-        # Enforce exact zero-EEG neutrality
-        eeg_nz = (eeg_env_btc.abs().sum(dim=(1, 2)) + eeg_mb_btcb.abs().sum(dim=(1, 2, 3)) > 0).to(aad_logits.dtype)
-        aad_logits = aad_logits * eeg_nz.view(bsz, 1, 1)
+        aad_logits = aad_logits * eeg_nz.to(aad_logits.dtype).view(bsz, 1, 1)
 
         pooled = h_btkd.mean(dim=2)  # (B, T_hops, H) — candidate permutation invariant
         sw_in = self.sw_proj(torch.cat([pooled, sym_feat], dim=-1))
@@ -418,6 +569,57 @@ class CausalDualPathMultibandSwitchNet(nn.Module):
             "s_env": s_env,
             "s_lat": s_lat,
         }
+
+    def forward(
+        self,
+        eeg_env_btc: torch.Tensor,
+        eeg_mb_btcb: torch.Tensor,
+        aud_gam_bkmt: torch.Tensor,
+        cand_az_rad: torch.Tensor,
+        *,
+        hop_samples: int = 32,
+        band_mask: torch.Tensor | None = None,
+        use_sqi: bool = False,
+        hazard_trig: torch.Tensor | None = None,
+        hazard_kappa: float = 0.0,
+        s_lat_override: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        bsz, n_t, _ = eeg_env_btc.shape
+        k_cand = aud_gam_bkmt.shape[1]
+        n_hops = n_t // int(hop_samples)
+
+        sqi_sample, sqi_hop = compute_causal_eeg_sqi(eeg_env_btc, eeg_mb_btcb, hop_samples=int(hop_samples))
+        sqi_arg = sqi_sample if use_sqi else None
+
+        if self.mode in ("env_only", "dualpath"):
+            s_env = self.env_path(
+                eeg_env_btc,
+                aud_gam_bkmt,
+                hop_samples=hop_samples,
+                sqi_sample=sqi_arg,
+                hazard_trig=hazard_trig,
+                hazard_kappa=float(hazard_kappa),
+            )  # (B, T_hops, K, 3)
+        else:
+            s_env = eeg_env_btc.new_zeros((bsz, n_hops, k_cand, 3))
+
+        if self.mode in ("lat_only", "dualpath"):
+            lat_out = self.lat_path(eeg_mb_btcb, cand_az_rad, hop_samples=hop_samples, band_mask=band_mask)
+            s_lat = lat_out["s_lat"] if s_lat_override is None else s_lat_override
+            sym_feat = lat_out["sym_feat"]
+            d_lr = lat_out["d_lr"]
+        else:
+            s_lat = eeg_env_btc.new_zeros((bsz, n_hops, k_cand)) if s_lat_override is None else s_lat_override
+            sym_feat = eeg_env_btc.new_zeros((bsz, n_hops, 3 * self.d_common))
+            d_lr = eeg_env_btc.new_zeros((bsz, n_hops, self.d_common))
+
+        eeg_nz = (eeg_env_btc.abs().sum(dim=(1, 2)) + eeg_mb_btcb.abs().sum(dim=(1, 2, 3)) > 0)
+        res = self.score_from_paths(s_env, s_lat, sym_feat, eeg_nz)
+        res["d_lr"] = d_lr
+        res["sym_feat"] = sym_feat
+        res["sqi_hop"] = sqi_hop
+        res["ear_eog_cue"] = extract_ear_eog_saccade_cue(eeg_mb_btcb, cand_az_rad, hop_samples=int(hop_samples))["ear_eog_scores"]
+        return res
 
 
 def compute_within_trial_switch_infonce(

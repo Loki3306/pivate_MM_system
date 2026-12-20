@@ -340,8 +340,9 @@ def run_aasd_benchmark(
     pack: dict[str, np.ndarray],
     *,
     fast_gate: bool = False,
-    eeg_epochs: int = 12,
-    ten_epochs: int = 16,
+    eval_mode: str = "loto",
+    eeg_epochs: int = 30,
+    ten_epochs: int = 20,
     seed: int = 42,
 ) -> dict[str, Any]:
     eeg = _preprocess_aasd_eeg_64hz(pack["eeg"])
@@ -352,26 +353,47 @@ def run_aasd_benchmark(
     subjects = pack["subjects"]
 
     uniq_s = np.unique(subjects)
-    # 6-fold LOSO (3 subjects per fold)
-    folds = [uniq_s[i : i + 3] for i in range(0, len(uniq_s), 3)]
-    if fast_gate:
-        folds = folds[:1]
-
-    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
-    slots = [(d, torch.cuda.Stream(device=torch.device(d))) if d.startswith("cuda") else (d, None) for d in devices]
-
-    fold_res: list[dict[str, Any] | None] = [None] * len(folds)
-
-    def _job(fi: int, d_str: str, st_obj: Any) -> None:
-        dev = torch.device(d_str)
-        ctx = torch.cuda.stream(st_obj) if (dev.type == "cuda" and st_obj is not None) else contextlib.nullcontext()
-        with ctx:
-            te_s = folds[fi]
+    if eval_mode == "loto":
+        # 5-fold trial-stratified LOTO across all subjects (every subject contributes train & test trials)
+        n_all = len(y_seq)
+        rng_loto = np.random.default_rng(seed)
+        perm_all = rng_loto.permutation(n_all)
+        folds_idx = np.array_split(perm_all, 5)
+        if fast_gate:
+            folds_idx = folds_idx[:1]
+        fold_masks = []
+        for te_i in folds_idx:
+            te_m = np.zeros(n_all, dtype=bool)
+            te_m[te_i] = True
+            rem_i = np.where(~te_m)[0]
+            n_va = max(1, len(rem_i) // 6)
+            va_m = np.zeros(n_all, dtype=bool)
+            va_m[rem_i[:n_va]] = True
+            tr_m = ~(te_m | va_m)
+            fold_masks.append((tr_m, va_m, te_m))
+    else:
+        folds = [uniq_s[i : i + 3] for i in range(0, len(uniq_s), 3)]
+        if fast_gate:
+            folds = folds[:1]
+        fold_masks = []
+        for te_s in folds:
             rem_s = [s for s in uniq_s if s not in set(te_s.tolist())]
             va_s = np.asarray(rem_s[:2])
             tr_m = ~np.isin(subjects, np.concatenate([te_s, va_s]))
             va_m = np.isin(subjects, va_s)
             te_m = np.isin(subjects, te_s)
+            fold_masks.append((tr_m, va_m, te_m))
+
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+    slots = [(d, torch.cuda.Stream(device=torch.device(d))) if d.startswith("cuda") else (d, None) for d in devices]
+
+    fold_res: list[dict[str, Any] | None] = [None] * len(fold_masks)
+
+    def _job(fi: int, d_str: str, st_obj: Any) -> None:
+        dev = torch.device(d_str)
+        ctx = torch.cuda.stream(st_obj) if (dev.type == "cuda" and st_obj is not None) else contextlib.nullcontext()
+        with ctx:
+            tr_m, va_m, te_m = fold_masks[fi]
 
             # Train PrefixCausalMultiScaleEEGNet directly on 60s trials (mode label per hop!)
             torch.manual_seed(seed + fi)
@@ -507,7 +529,7 @@ def run_aasd_benchmark(
             if dev.type == "cuda" and st_obj is not None:
                 st_obj.synchronize()
 
-    s88._run_jobs_dynamic(len(folds), slots, _job)
+    s88._run_jobs_dynamic(len(fold_masks), slots, _job)
     valid = [r for r in fold_res if r is not None]
     out = {
         "eeg_2s_2w": float(np.mean([r["eeg_2s_2w"] for r in valid])),
@@ -526,7 +548,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cache-npz", type=Path, default=Path("/kaggle/working/aasd_64hz_cache.npz"))
     p.add_argument("--inspect-only", action="store_true")
     p.add_argument("--fast-gate", action="store_true")
-    p.add_argument("--eeg-epochs", type=int, default=10)
+    p.add_argument("--eval-mode", type=str, choices=["loto", "loso"], default="loto")
+    p.add_argument("--eeg-epochs", type=int, default=30)
     p.add_argument("--ten-epochs", type=int, default=20)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "aasd_real_switch")
     args = p.parse_args(argv)
@@ -549,8 +572,8 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     pack = build_or_load_aasd_cache(eeg_dir, audio_dir, args.cache_npz)
     res = run_aasd_benchmark(
-        pack, fast_gate=args.fast_gate,
-        eeg_epochs=(14 if args.fast_gate else args.eeg_epochs),
+        pack, fast_gate=args.fast_gate, eval_mode=args.eval_mode,
+        eeg_epochs=(25 if args.fast_gate else args.eeg_epochs),
         ten_epochs=(20 if args.fast_gate else args.ten_epochs),
     )
     print(f"\n=== AASD REAL-SWITCH BENCHMARK (fast_gate={args.fast_gate} | EEG 2s={res['eeg_2s_2w']:.4f} 10s={res['eeg_10s_2w']:.4f}) ===")

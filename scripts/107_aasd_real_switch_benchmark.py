@@ -74,6 +74,18 @@ def inspect_aasd_schema(eeg_dir: Path, audio_dir: Path) -> None:
                 else:
                     attrs = [a for a in dir(v) if not a.startswith("_")]
                     print(f"  {k}: {type(v).__name__} attrs={attrs[:15]}")
+                    if hasattr(v, "data"):
+                        data_a = np.asarray(v.data)
+                        print(f"    .data shape={data_a.shape} dtype={data_a.dtype}")
+                    if hasattr(v, "event"):
+                        ev = v.event
+                        print(f"    .event len={len(ev) if hasattr(ev, '__len__') else 1}")
+                        if hasattr(ev, "__len__") and len(ev) > 0:
+                            e_attrs = [a for a in dir(ev[0]) if not a.startswith("_")]
+                            print(f"    .event[0] attrs={e_attrs}")
+                            for ei in range(min(25, len(ev))):
+                                vals = {a: getattr(ev[ei], a) for a in e_attrs}
+                                print(f"      ev[{ei}]: {vals}")
         except NotImplementedError:
             import h5py
             with h5py.File(str(sample_mat), "r") as f:
@@ -84,9 +96,14 @@ def inspect_aasd_schema(eeg_dir: Path, audio_dir: Path) -> None:
                 f.visititems(_walk)
 
     if wavs:
-        import wave
-        with wave.open(str(wavs[0]), "rb") as wf:
-            print(f"\nSample WAV {wavs[0].name}: ch={wf.getnchannels()} sr={wf.getframerate()} dur={wf.getnframes()/wf.getframerate():.2f}s")
+        import scipy.io.wavfile as wavfile
+        sr, wdata = wavfile.read(str(wavs[0]))
+        wf_f = wdata.astype(np.float64)
+        corr_lr = float(np.corrcoef(wf_f[:, 0], wf_f[:, 1])[0, 1]) if wf_f.ndim == 2 and wf_f.shape[1] >= 2 else 0.0
+        print(f"\nSample WAV {wavs[0].name}: shape={wdata.shape} sr={sr} dur={len(wdata)/sr:.2f}s corr(L,R)={corr_lr:.4f}")
+        other = [p.name for p in sorted(audio_dir.rglob("*")) if p.is_file() and p.suffix.lower() != ".wav"]
+        if other:
+            print(f"Non-wav files in audio_dir: {other[:10]}")
 
 
 def main(argv: list[str] | None = None) -> int:

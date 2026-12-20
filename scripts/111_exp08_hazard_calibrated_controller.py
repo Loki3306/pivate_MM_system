@@ -559,9 +559,9 @@ def main(argv: list[str] | None = None) -> int:
             g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
             win_feats_v3=win_feats_v3, y_all=y_all, subjects=subjects, trial_ids=trial_ids,
             ckpt_dir=cdir, seeds=seeds,
-            dp_epochs=(2 if args.fast_gate else args.dp_epochs),
-            eeg_epochs=(2 if args.fast_gate else args.eeg_epochs),
-            ten_epochs=(5 if args.fast_gate else args.ten_epochs),
+            dp_epochs=(6 if args.fast_gate else args.dp_epochs),
+            eeg_epochs=(4 if args.fast_gate else args.eeg_epochs),
+            ten_epochs=(10 if args.fast_gate else args.ten_epochs),
             max_folds=(1 if args.fast_gate else None),
             fast_gate=args.fast_gate,
         )

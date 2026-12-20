@@ -839,6 +839,8 @@ class ProductControllerConfig:
     max_uncertainty: float = 0.985
     enable_ten_suspect: bool = False
     ten_hazard_thresh: float = 0.45
+    hmm_confirm_margin: float = 0.07
+    slow_hmm_margin: float = 0.12
 
 
 class ProductTriggerVerifyController:
@@ -1103,7 +1105,7 @@ class ProductTriggerVerifyController:
                 prop_kin_active = True
 
             # Confirmation criteria: SQI-weighted LLR, sticky HMM posterior margin, or noisy-EEG kinematic sustain
-            hmm_agree = (self.post[prop] > self.post[cur] + 0.07) and (pe[prop] >= pe[cur] - 0.08)
+            hmm_agree = (self.post[prop] > self.post[cur] + self.cfg.hmm_confirm_margin) and (pe[prop] >= pe[cur] - 0.08)
             sustain_noisy_ok = (
                 prop_kin_active
                 and (self.suspect_hops >= self.cfg.sustain_confirm_hops)
@@ -1169,8 +1171,8 @@ class ProductTriggerVerifyController:
 
         # Stationary-head covert attention confirmation via clean neural LLR or sticky HMM posterior
         hmm_cand = int(np.argmax(self.post))
-        best_other = hmm_cand if (hmm_cand != cur and self.post[hmm_cand] > self.post[cur] + 0.10) else int(np.argmax(self.llr))
-        slow_ok = (self.llr[best_other] >= self.cfg.slow_confirm_llr_thresh) or (self.post[best_other] > self.post[cur] + 0.12)
+        best_other = hmm_cand if (hmm_cand != cur and self.post[hmm_cand] > self.post[cur] + max(0.05, self.cfg.slow_hmm_margin - 0.02)) else int(np.argmax(self.llr))
+        slow_ok = (self.llr[best_other] >= self.cfg.slow_confirm_llr_thresh) or (self.post[best_other] > self.post[cur] + self.cfg.slow_hmm_margin)
         if (
             best_other != cur
             and self.hops_since_switch >= self.cfg.dwell_hops
@@ -1336,17 +1338,27 @@ def calibrate_trigger_verify_pareto(
         y_post = y_post[sub_idx]
         h_sw = h_sw[sub_idx]
 
-    llr_pairs = ((0.95, 1.30), (1.55, 2.00)) if fast_grid else ((0.95, 1.30), (1.25, 1.65), (1.60, 2.05))
+    # 12-point (8 in fast_grid) grid spanning fast-switch to low-FA (<100/hr) regimes
+    regime_pts = (
+        (0.015, 0.95, 1.30, 0.07, 0.12),
+        (0.008, 1.45, 1.95, 0.16, 0.24),
+        (0.004, 1.95, 2.60, 0.26, 0.36),
+    )
+    if fast_grid:
+        regime_pts = (regime_pts[0], regime_pts[2])
     candidates: list[ProductControllerConfig] = []
-    for dwell in (5, 8):
-        for ten_th in (0.35, 0.50):
-            for c_llr, s_llr in llr_pairs:
+    for dwell in (5, 9):
+        for ten_th in (0.35, 0.55):
+            for b_haz, c_llr, s_llr, h_m, sh_m in regime_pts:
                 candidates.append(
                     ProductControllerConfig(
                         dwell_hops=dwell,
+                        base_hazard=b_haz,
                         ten_hazard_thresh=ten_th,
                         confirm_llr_thresh=c_llr,
                         slow_confirm_llr_thresh=s_llr,
+                        hmm_confirm_margin=h_m,
+                        slow_hmm_margin=sh_m,
                         enable_ten_suspect=enable_ten_suspect,
                     )
                 )

@@ -1,11 +1,20 @@
-"""EXP-06: Factorized Real-Time Switching Ablation (Carta Alpha-Drop + 3-Phase CRF + Distilled Causal EEG + SPRT Asymmetric Gain).
+"""EXP-06: Strictly Controlled One-Factor-at-a-Time Switching Ablation (06A–06I).
 
-Runs strictly controlled one-factor-at-a-time ablations over frozen calibrated V3
-(`v3_steady_exp01_v2`) across all available GPUs (`s88._run_jobs_dynamic` + CUDA streams):
-  1. `arm1_v3_ten_base`      : 16-dim TEN + 5-state HMM (EXP-05D baseline)
-  2. `arm2_alpha_crf_3phase` : + 18-dim TEN (8-12 Hz alpha drop + 1s/10s KL) + 3-phase Carta ramp + 2-state CRF
-  3. `arm3_whiten_distill`   : + causal_whiten_batch_64hz + V2 ea_640 KL distillation on PrefixCausalMultiScaleEEGNet
-  4. `arm4_sprt_asym_gain`   : + SPRT log-likelihood accumulator + Asymmetric Dual-Stage Gain Controller
+Fixes all methodological & parity requirements over frozen calibrated V3 (`v3_steady_exp01_v2`):
+  - **Cross-fitted V3 training inputs**: Every TEN training/val/test trajectory uses strictly
+    out-of-sample V3 predictions (`p_oof`) from a V3 model that never trained on that trial.
+  - **30s-continuous whitening parity**: `causal_whiten_batch_64hz` is applied to continuous 30s
+    streams first, and 10s training windows are sliced from those whitened 30s streams.
+  - **True 1-factor-at-a-time arms**:
+      06A_base_ten         : 16-dim TEN + hard targets + BCE hazard + 5-state HMM
+      06B_alpha_db         : + 17th dim (8-12 Hz alpha change in dB vs preceding 5s-tau EMA)
+      06C_short_long_kl    : + 18th dim (1s vs 10s EEG KL divergence)
+      06D_soft_dest_3phase : + 3-phase soft dual-encoding destination targets (Carta et al.)
+      06E_binary_crf       : + 2-state [STEADY, TRANSITION] binary linear-chain CRF
+      06F_causal_whiten    : + 30s-continuous causal_whiten_batch_64hz on EEG
+      06G_v2_distill       : + V2 ea_640 KL distillation on whitened PrefixCausalMultiScaleEEGNet
+      06H_seq_llr_only     : + leaky sequential log-evidence accumulator (bypass-free seq_only=True)
+      06I_combined_ctrl    : + combined 5-state HMM + sequential LLR accumulator
 
 Usage:
   python -u scripts/105_exp06_switching_ablation.py \
@@ -48,11 +57,8 @@ from src.deployment.attention_controller import (
 )
 from src.deployment.subject_calibration import causal_whiten_batch_64hz
 from src.models.transition_evidence_net import (
-    TEN_FEATURE_DIM,
-    TEN_V2_FEATURE_DIM,
     PrefixCausalMultiScaleEEGNet,
     TransitionEvidenceNet,
-    build_ten_features,
     build_ten_features_v2,
     build_three_phase_dest_targets,
     compute_ten_loss,
@@ -76,6 +82,25 @@ s100 = importlib.import_module("scripts.100_v3_cheatproof_ablation_audit")
 s101 = importlib.import_module("scripts.101_v3_controller_eval")
 s103 = importlib.import_module("scripts.103_exp04c_controlled_ablation")
 s104 = importlib.import_module("scripts.104_exp05_transition_suite")
+
+
+def _whiten_30s_and_slice_windows(
+    eeg_win: np.ndarray,
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    indices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct continuous 30s trials, apply causal_whiten_batch_64hz, and slice 10s windows.
+
+    Guarantees identical causal whitening state between 10s training windows and 30s inference.
+    Returns `(eeg_30s_whitened, eeg_10s_windows_from_30s)`.
+    """
+    eeg_30s, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, indices)
+    eeg_30s_wh = causal_whiten_batch_64hz(eeg_30s)
+    # Standard MAESTRO 5 overlapping 10s windows per 30s trial: starts at 0, 320, 640, 960, 1280
+    slices = [eeg_30s_wh[:, s0 : s0 + 640, :] for s0 in (0, 320, 640, 960, 1280)]
+    eeg_10s_wh = np.stack(slices, axis=1).reshape(-1, 640, eeg_win.shape[-1]).astype(np.float32)
+    return eeg_30s_wh, eeg_10s_wh
 
 
 def _train_distilled_multiscale_eeg(
@@ -138,7 +163,6 @@ def _train_distilled_multiscale_eeg(
                 h_sel = model.forward_all_hops(eeg_tr_t[b], ab_p, hops_to_eval=sel_hops, horizons_64hz=train_horizons)
                 yb = yp.unsqueeze(1).unsqueeze(-1).expand(-1, h_sel.shape[1], h_sel.shape[3])
                 loss_ce = F.cross_entropy(h_sel.float().permute(0, 1, 3, 2).reshape(-1, k_cand), yb.reshape(-1))
-                # Distill final 10s horizon logits against V2 teacher
                 stu_10s = h_sel[:, -1, :, -1].float()
                 p_tea = F.softmax(tea_p / temp_d, dim=-1)
                 loss_kl = F.kl_div(F.log_softmax(stu_10s / temp_d, dim=-1), p_tea, reduction="batchmean") * (temp_d * temp_d)
@@ -186,6 +210,7 @@ def _train_ten_v2_fold(
     y_haz_va: np.ndarray,
     *,
     device: torch.device,
+    use_crf: bool = True,
     epochs: int = 16,
     batch_size: int = 128,
     seed: int = 42,
@@ -219,13 +244,13 @@ def _train_ten_v2_fold(
                 xb[drop_r[:, 2] < 0.15, :, :, 14:15] = 0.0
             opt.zero_grad(set_to_none=True)
             out = model(xb)
-            loss = compute_ten_loss_v2(out, ydtr[b], yhtr[b], model.crf_trans)
+            loss = compute_ten_loss_v2(out, ydtr[b], yhtr[b], model.crf_trans, use_crf=use_crf)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
         model.eval()
         with torch.no_grad():
-            vl = float(compute_ten_loss_v2(model(xva), ydva, yhva, model.crf_trans).item())
+            vl = float(compute_ten_loss_v2(model(xva), ydva, yhva, model.crf_trans, use_crf=use_crf).item())
             if vl < best_loss:
                 best_loss = vl
                 best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -239,20 +264,72 @@ def _roll_5state_full(
     hz_arr: np.ndarray,
     q_arr: np.ndarray,
     *,
-    use_sprt: bool = False,
+    use_seq_llr: bool = False,
+    seq_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     bsz, t_hops, k_cand = ps_arr.shape
     preds = np.zeros((bsz, t_hops), dtype=np.int64)
     states = np.empty((bsz, t_hops), dtype=object)
     suspects = np.zeros((bsz, t_hops), dtype=np.int64)
     for bi in range(bsz):
-        c5 = DestinationAwareHMMController(k_cand=k_cand, use_sprt=use_sprt)
+        c5 = DestinationAwareHMMController(k_cand=k_cand, use_seq_llr=use_seq_llr, seq_only=seq_only)
         for ti in range(t_hops):
             res = c5.update(ps_arr[bi, ti], float(hz_arr[bi, ti]), q_arr[bi, ti])
             preds[bi, ti] = int(res["selected"])
             states[bi, ti] = res["state"]
             suspects[bi, ti] = int(res.get("suspect", res["selected"]))
     return preds, states, suspects
+
+
+def _build_crossfit_v3_cache(
+    splits: list[tuple[int, str, np.ndarray, np.ndarray, np.ndarray]],
+    win_feats_v3: np.ndarray,
+    y_all: np.ndarray,
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    ckpt_dir: Path,
+    cal_data: dict[str, Any],
+    seeds: list[int],
+    device: torch.device,
+) -> dict[int, dict[str, Any]]:
+    """Compute strictly out-of-sample (cross-fitted) steady & spliced V3 probabilities per held-out fold."""
+    oof_by_fold: dict[int, dict[str, Any]] = {}
+    for fold_id, _fname, _tr, _va, te_idx in splits:
+        x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
+        v3_models: list[V3RichLatentUnifiedNet] = []
+        for sv in seeds:
+            cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
+            m = V3RichLatentUnifiedNet().to(device)
+            m.load_state_dict(torch.load(str(cp), map_location=device, weights_only=True))
+            m.eval()
+            v3_models.append(m)
+        temp_t = float(cal_data.get(str(fold_id), {}).get("mean_T", 1.0))
+
+        def _infer(x_arr: np.ndarray) -> np.ndarray:
+            chunks = []
+            with torch.no_grad():
+                for b0 in range(0, len(x_arr), 256):
+                    xt = torch.from_numpy(x_arr[b0 : b0 + 256]).to(device=device, dtype=torch.float32)
+                    chunks.append(np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0))
+            return s101.softmax_np(np.concatenate(chunks, axis=0), temp_t)
+
+        yt_t = torch.from_numpy(y_te)
+        part = s96._make_partner(yt_t).numpy()
+        g = torch.Generator().manual_seed(20260 + fold_id * 97 + seeds[0] % 97)
+        h_sw_t, _ = s96.sample_switch_params(len(y_te), device=torch.device("cpu"), generator=g)
+        x_sw_v3, _ = s100.make_raw_spliced_trajectories_no_synth(
+            torch.from_numpy(x_te_v3[part]), yt_t[part], torch.from_numpy(x_te_v3), yt_t, h_sw_t
+        )
+        oof_by_fold[fold_id] = {
+            "te_idx": te_idx,
+            "y": y_te,
+            "s": s_te,
+            "part": part,
+            "h_sw": h_sw_t.numpy().astype(np.int64),
+            "p_st": _infer(x_te_v3),
+            "p_sw": _infer(x_sw_v3.numpy().astype(np.float32)),
+        }
+    return oof_by_fold
 
 
 def run_exp06_regime(
@@ -278,7 +355,7 @@ def run_exp06_regime(
     eeg_epochs: int = 20,
     ten_epochs: int = 16,
 ) -> dict[str, Any]:
-    """Run controlled one-factor-at-a-time EXP-06 switching ablation."""
+    """Run controlled one-factor-at-a-time EXP-06A-I switching ablation."""
     cal_path = ckpt_dir / "v3_calibration.json"
     cal_data = json.loads(cal_path.read_text(encoding="utf-8")).get("folds", {}) if cal_path.exists() else {}
 
@@ -292,7 +369,21 @@ def run_exp06_regime(
         else:
             slots.append((d_str, None))
 
-    arm_names = ("arm1_v3_ten_base", "arm2_alpha_crf_3phase", "arm3_whiten_distill", "arm4_sprt_asym_gain")
+    # Precompute strictly out-of-sample cross-fitted V3 steady & spliced predictions
+    oof_dev = torch.device(devices[0])
+    oof_v3 = _build_crossfit_v3_cache(splits, win_feats_v3, y_all, subjects, trial_ids, ckpt_dir, cal_data, seeds, oof_dev)
+
+    arm_names = (
+        "06A_base_ten",
+        "06B_alpha_db",
+        "06C_short_long_kl",
+        "06D_soft_dest_3phase",
+        "06E_binary_crf",
+        "06F_causal_whiten",
+        "06G_v2_distill",
+        "06H_seq_llr_only",
+        "06I_combined_ctrl",
+    )
     fold_results: list[dict[str, Any] | None] = [None] * len(splits)
 
     def _fold_job(fi: int, dev_str: str, stream_obj: Any) -> None:
@@ -301,226 +392,186 @@ def run_exp06_regime(
         t_fold0 = time.perf_counter()
         stream_ctx = torch.cuda.stream(stream_obj) if (dev.type == "cuda" and stream_obj is not None) else contextlib.nullcontext()
         with stream_ctx:
-            eeg_tr, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, tr_idx)
-            aud_tr_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, tr_idx)
-            aud_tr = np.ascontiguousarray(np.transpose(aud_tr_tkm, (0, 2, 3, 1)))
-            eeg_va, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, va_idx)
-            aud_va_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, va_idx)
-            aud_va = np.ascontiguousarray(np.transpose(aud_va_tkm, (0, 2, 3, 1)))
-            eeg_te, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, te_idx)
-            aud_te_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, te_idx)
-            aud_te = np.ascontiguousarray(np.transpose(aud_te_tkm, (0, 2, 3, 1)))
+            # Build split bundles using strictly cross-fitted V3 predictions from other folds (when >1 fold)
+            def _load_crossfit_split(split_idx: np.ndarray, is_test: bool = False):
+                if len(splits) > 1 and not is_test:
+                    idx_set = set(split_idx.tolist())
+                    sub_folds = [fid for fid, *_ in splits if fid != fold_id and set(oof_v3[fid]["te_idx"].tolist()).issubset(idx_set)]
+                else:
+                    sub_folds = [fold_id] if is_test else [splits[0][0]]
+                e_st_l, a_st_l, gu_st_l, gv_st_l, ry_st_l, ig_st_l, iv_st_l = [], [], [], [], [], [], []
+                e_sw_l, a_sw_l, gu_sw_l, gv_sw_l, ry_sw_l, ig_sw_l, iv_sw_l = [], [], [], [], [], [], []
+                p_st_l, p_sw_l, y_l, s_l, part_l, h_l = [], [], [], [], [], []
+                e_wh30_l, e_wh10_l, e_sw_wh_l = [], [], []
+                for fid in sub_folds:
+                    f_idx = oof_v3[fid]["te_idx"]
+                    e30, _, _ = stitch_continuous_30s_trials(eeg_win, subjects, trial_ids, f_idx)
+                    a30_tkm, _, _ = stitch_continuous_30s_trials(aud_win, subjects, trial_ids, f_idx)
+                    a30 = np.ascontiguousarray(np.transpose(a30_tkm, (0, 2, 3, 1)))
+                    gu30, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, f_idx)
+                    gv30, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, f_idx)
+                    ry30, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, f_idx)
+                    ig30, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, f_idx)
+                    iv30, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, f_idx)
+                    part = oof_v3[fid]["part"]
+                    h_sw = oof_v3[fid]["h_sw"]
 
-            gu_tr, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, tr_idx)
-            gv_tr, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, tr_idx)
-            ry_tr, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, tr_idx)
-            ig_tr, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, tr_idx)
-            iv_tr, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, tr_idx)
+                    e_sw = make_raw_64hz_spliced_trials(e30[part], e30, h_sw)
+                    e30_wh, e10_wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, f_idx)
+                    e_sw_wh = causal_whiten_batch_64hz(e_sw)
 
-            gu_va, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, va_idx)
-            gv_va, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, va_idx)
-            ry_va, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, va_idx)
-            ig_va, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, va_idx)
-            iv_va, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, va_idx)
+                    e_st_l.append(e30); a_st_l.append(a30); gu_st_l.append(gu30); gv_st_l.append(gv30)
+                    ry_st_l.append(ry30); ig_st_l.append(ig30); iv_st_l.append(iv30)
+                    e_sw_l.append(e_sw); a_sw_l.append(make_raw_64hz_spliced_trials(a30[part], a30, h_sw, time_axis=3))
+                    gu_sw_l.append(make_raw_64hz_spliced_trials(gu30[part], gu30, h_sw))
+                    gv_sw_l.append(make_raw_64hz_spliced_trials(gv30[part], gv30, h_sw))
+                    ry_sw_l.append(make_raw_64hz_spliced_trials(ry30[part], ry30, h_sw))
+                    ig_sw_l.append(make_raw_64hz_spliced_trials(ig30[part], ig30, h_sw))
+                    iv_sw_l.append(make_raw_64hz_spliced_trials(iv30[part], iv30, h_sw))
+                    e_wh30_l.append(e30_wh); e_wh10_l.append(e10_wh); e_sw_wh_l.append(e_sw_wh)
+                    p_st_l.append(oof_v3[fid]["p_st"]); p_sw_l.append(oof_v3[fid]["p_sw"])
+                    y_l.append(oof_v3[fid]["y"]); s_l.append(oof_v3[fid]["s"])
+                    part_l.append(part); h_l.append(h_sw)
+                return {
+                    "e_st": np.concatenate(e_st_l), "a_st": np.concatenate(a_st_l),
+                    "gu_st": np.concatenate(gu_st_l), "gv_st": np.concatenate(gv_st_l),
+                    "ry_st": np.concatenate(ry_st_l), "ig_st": np.concatenate(ig_st_l), "iv_st": np.concatenate(iv_st_l),
+                    "e_sw": np.concatenate(e_sw_l), "a_sw": np.concatenate(a_sw_l),
+                    "gu_sw": np.concatenate(gu_sw_l), "gv_sw": np.concatenate(gv_sw_l),
+                    "ry_sw": np.concatenate(ry_sw_l), "ig_sw": np.concatenate(ig_sw_l), "iv_sw": np.concatenate(iv_sw_l),
+                    "e_wh30": np.concatenate(e_wh30_l), "e_wh10": np.concatenate(e_wh10_l), "e_sw_wh": np.concatenate(e_sw_wh_l),
+                    "p_st": np.concatenate(p_st_l), "p_sw": np.concatenate(p_sw_l),
+                    "y": np.concatenate(y_l), "s": np.concatenate(s_l), "h_sw": np.concatenate(h_l),
+                    "y_pre": np.concatenate([y_l[k][part_l[k]] for k in range(len(y_l))]),
+                }
 
-            gu_te, _, _ = stitch_continuous_30s_trials(g_unit_win, subjects, trial_ids, te_idx)
-            gv_te, _, _ = stitch_continuous_30s_trials(g_val_win, subjects, trial_ids, te_idx)
-            ry_te, _, _ = stitch_continuous_30s_trials(ry_win, subjects, trial_ids, te_idx)
-            ig_te, _, _ = stitch_continuous_30s_trials(ig_yaw_win, subjects, trial_ids, te_idx)
-            iv_te, _, _ = stitch_continuous_30s_trials(iv_win, subjects, trial_ids, te_idx)
+            tr_b = _load_crossfit_split(tr_idx, is_test=False)
+            va_b = _load_crossfit_split(va_idx, is_test=False)
+            te_b = _load_crossfit_split(te_idx, is_test=True)
 
-            x_tr_v3, y_tr, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, tr_idx)
-            x_va_v3, y_va, _, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, va_idx)
-            x_te_v3, y_te, s_te, _ = s99.build_trial_trajectories_v3(win_feats_v3, y_all, subjects, trial_ids, te_idx)
-
-            v3_models: list[V3RichLatentUnifiedNet] = []
-            for sv in seeds:
-                cp = ckpt_dir / f"v3_unified_s{sv}_fold{fold_id}.pt"
-                m = V3RichLatentUnifiedNet().to(dev)
-                m.load_state_dict(torch.load(str(cp), map_location=dev, weights_only=True))
-                m.eval()
-                v3_models.append(m)
-            temp_t = float(cal_data.get(str(fold_id), {}).get("mean_T", 1.0))
-
-            def _infer_v3(x_arr: np.ndarray) -> np.ndarray:
-                chunks = []
-                with torch.no_grad():
-                    for b0 in range(0, len(x_arr), 256):
-                        xt = torch.from_numpy(x_arr[b0 : b0 + 256]).to(device=dev, dtype=torch.float32)
-                        chunks.append(np.mean([mod.forward_sequence(xt)["logits"].float().cpu().numpy() for mod in v3_models], axis=0))
-                return np.concatenate(chunks, axis=0)
-
-            def _splice_bundle(x_v3_a: np.ndarray, y_a: np.ndarray, e_a: np.ndarray, a_a: np.ndarray, gu_a: np.ndarray, gv_a: np.ndarray, ry_a: np.ndarray, ig_a: np.ndarray, iv_a: np.ndarray, seed_s: int):
-                yt_t = torch.from_numpy(y_a)
-                part = s96._make_partner(yt_t).numpy()
-                g = torch.Generator().manual_seed(int(seed_s))
-                h_sw_t, _ = s96.sample_switch_params(len(y_a), device=torch.device("cpu"), generator=g)
-                h_sw = h_sw_t.numpy().astype(np.int64)
-                x_v3_sw, _ = s100.make_raw_spliced_trajectories_no_synth(
-                    torch.from_numpy(x_v3_a[part]), yt_t[part], torch.from_numpy(x_v3_a), yt_t, h_sw_t
-                )
-                return (
-                    x_v3_sw.numpy().astype(np.float32),
-                    make_raw_64hz_spliced_trials(e_a[part], e_a, h_sw),
-                    make_raw_64hz_spliced_trials(a_a[part], a_a, h_sw, time_axis=3),
-                    make_raw_64hz_spliced_trials(gu_a[part], gu_a, h_sw),
-                    make_raw_64hz_spliced_trials(gv_a[part], gv_a, h_sw),
-                    make_raw_64hz_spliced_trials(ry_a[part], ry_a, h_sw),
-                    make_raw_64hz_spliced_trials(ig_a[part], ig_a, h_sw),
-                    make_raw_64hz_spliced_trials(iv_a[part], iv_a, h_sw),
-                    h_sw,
-                )
-
-            xv3_tr_sw, eeg_tr_sw, aud_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw, h_tr_sw = _splice_bundle(
-                x_tr_v3, y_tr, eeg_tr, aud_tr, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr, 1000 + fold_id
-            )
-            xv3_va_sw, eeg_va_sw, aud_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw, h_va_sw = _splice_bundle(
-                x_va_v3, y_va, eeg_va, aud_va, gu_va, gv_va, ry_va, ig_va, iv_va, 2000 + fold_id
-            )
-            xv3_te_sw, eeg_te_sw, aud_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw, h_te_sw = _splice_bundle(
-                x_te_v3, y_te, eeg_te, aud_te, gu_te, gv_te, ry_te, ig_te, iv_te, 20260 + seeds[0] % 97
-            )
-
-            p_tr_st, p_tr_sw = s101.softmax_np(_infer_v3(x_tr_v3), temp_t), s101.softmax_np(_infer_v3(xv3_tr_sw), temp_t)
-            p_va_st, p_va_sw = s101.softmax_np(_infer_v3(x_va_v3), temp_t), s101.softmax_np(_infer_v3(xv3_va_sw), temp_t)
-            p_te_st, p_te_sw = s101.softmax_np(_infer_v3(x_te_v3), temp_t), s101.softmax_np(_infer_v3(xv3_te_sw), temp_t)
-
-            # 1) Base multi-scale EEG (unwhitened, non-distilled) for Arms 1 & 2
+            # 3 EEG models per fold: (1) unwhitened base, (2) 30s-whitened, (3) 30s-whitened + V2 distilled
             bs_eeg = 128 if dev.type == "cuda" else 8
             aud_tr_w = np.ascontiguousarray(np.transpose(aud_win[tr_idx], (0, 2, 3, 1)))
             aud_va_w = np.ascontiguousarray(np.transpose(aud_win[va_idx], (0, 2, 3, 1)))
+            _, eeg_tr_10wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, tr_idx)
+            _, eeg_va_10wh = _whiten_30s_and_slice_windows(eeg_win, subjects, trial_ids, va_idx)
+
             ms_base = s104._train_multiscale_eeg_fold(
-                eeg_win[tr_idx], aud_tr_w, y_all[tr_idx],
-                eeg_win[va_idx], aud_va_w, y_all[va_idx],
+                eeg_win[tr_idx], aud_tr_w, y_all[tr_idx], eeg_win[va_idx], aud_va_w, y_all[va_idx],
                 device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
             )
-            ms_tr_st, ms_tr_sw = s104._infer_multiscale_eeg(ms_base, eeg_tr, aud_tr, dev), s104._infer_multiscale_eeg(ms_base, eeg_tr_sw, aud_tr_sw, dev)
-            ms_va_st, ms_va_sw = s104._infer_multiscale_eeg(ms_base, eeg_va, aud_va, dev), s104._infer_multiscale_eeg(ms_base, eeg_va_sw, aud_va_sw, dev)
-            ms_te_st, ms_te_sw = s104._infer_multiscale_eeg(ms_base, eeg_te, aud_te, dev), s104._infer_multiscale_eeg(ms_base, eeg_te_sw, aud_te_sw, dev)
+            ms_wh = s104._train_multiscale_eeg_fold(
+                eeg_tr_10wh, aud_tr_w, y_all[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
+                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+            )
+            ms_dist = _train_distilled_multiscale_eeg(
+                eeg_tr_10wh, aud_tr_w, y_all[tr_idx], ea640_win[tr_idx], eeg_va_10wh, aud_va_w, y_all[va_idx],
+                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
+            )
+
+            def _infer_all(ms_mod, e_tr_s, e_tr_w, e_va_s, e_va_w, e_te_s, e_te_w):
+                return (
+                    s104._infer_multiscale_eeg(ms_mod, e_tr_s, tr_b["a_st"], dev),
+                    s104._infer_multiscale_eeg(ms_mod, e_tr_w, tr_b["a_sw"], dev),
+                    s104._infer_multiscale_eeg(ms_mod, e_va_s, va_b["a_st"], dev),
+                    s104._infer_multiscale_eeg(ms_mod, e_va_w, va_b["a_sw"], dev),
+                    s104._infer_multiscale_eeg(ms_mod, e_te_s, te_b["a_st"], dev),
+                    s104._infer_multiscale_eeg(ms_mod, e_te_w, te_b["a_sw"], dev),
+                )
+
+            mb_tr_st, mb_tr_sw, mb_va_st, mb_va_sw, mb_te_st, mb_te_sw = _infer_all(
+                ms_base, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"]
+            )
+            mw_tr_st, mw_tr_sw, mw_va_st, mw_va_sw, mw_te_st, mw_te_sw = _infer_all(
+                ms_wh, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"]
+            )
+            md_tr_st, md_tr_sw, md_va_st, md_va_sw, md_te_st, md_te_sw = _infer_all(
+                ms_dist, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"]
+            )
 
             # Targets
-            def _ten_targets(y_pre_a: np.ndarray, h_arr: np.ndarray, t_hops: int = 60):
-                part = s96._make_partner(torch.from_numpy(y_pre_a)).numpy()
-                y_pre = y_pre_a[part]
-                yd = np.zeros((len(y_pre_a), t_hops), dtype=np.int64)
-                yh = np.zeros((len(y_pre_a), t_hops), dtype=np.float32)
-                for i in range(len(y_pre_a)):
+            k_cand = te_b["p_st"].shape[-1]
+            def _make_tgts(b_dict):
+                y_post, y_pre, h_arr = b_dict["y"], b_dict["y_pre"], b_dict["h_sw"]
+                yd_sw = np.zeros((len(y_post), 60), dtype=np.int64)
+                yh_sw = np.zeros((len(y_post), 60), dtype=np.float32)
+                for i in range(len(y_post)):
                     h0 = int(h_arr[i])
-                    yd[i, :h0] = int(y_pre[i])
-                    yd[i, h0:] = int(y_pre_a[i])
-                    yh[i, h0 : min(t_hops, h0 + 6)] = 1.0
-                soft_sw = build_three_phase_dest_targets(y_pre, y_pre_a, h_arr, n_hops=t_hops, k_cand=p_te_st.shape[-1], overlap_hops=6)
-                return yd, yh, soft_sw
+                    yd_sw[i, :h0] = int(y_pre[i])
+                    yd_sw[i, h0:] = int(y_post[i])
+                    yh_sw[i, h0 : min(60, h0 + 6)] = 1.0
+                soft_sw = build_three_phase_dest_targets(y_pre, y_post, h_arr, n_hops=60, k_cand=k_cand, overlap_hops=6)
+                soft_st = np.broadcast_to(np.eye(k_cand, dtype=np.float32)[y_post][:, None, :], (len(y_post), 60, k_cand)).copy()
+                return (
+                    np.concatenate([np.broadcast_to(y_post[:, None], (len(y_post), 60)), yd_sw], axis=0),
+                    np.concatenate([np.zeros((len(y_post), 60), dtype=np.float32), yh_sw], axis=0),
+                    np.concatenate([soft_st, soft_sw], axis=0),
+                )
 
-            yd_tr_sw, yh_tr_sw, soft_tr_sw = _ten_targets(y_tr, h_tr_sw)
-            yd_va_sw, yh_va_sw, soft_va_sw = _ten_targets(y_va, h_va_sw)
-            k_cand = p_te_st.shape[-1]
-            soft_tr_st = np.broadcast_to(np.eye(k_cand, dtype=np.float32)[y_tr][:, None, :], (len(y_tr), 60, k_cand)).copy()
-            soft_va_st = np.broadcast_to(np.eye(k_cand, dtype=np.float32)[y_va][:, None, :], (len(y_va), 60, k_cand)).copy()
+            yd_tr, yh_tr, soft_tr = _make_tgts(tr_b)
+            yd_va, yh_va, soft_va = _make_tgts(va_b)
 
-            yd_tr_all = np.concatenate([np.broadcast_to(y_tr[:, None], (len(y_tr), 60)), yd_tr_sw], axis=0)
-            yh_tr_all = np.concatenate([np.zeros((len(y_tr), 60), dtype=np.float32), yh_tr_sw], axis=0)
-            yd_va_all = np.concatenate([np.broadcast_to(y_va[:, None], (len(y_va), 60)), yd_va_sw], axis=0)
-            yh_va_all = np.concatenate([np.zeros((len(y_va), 60), dtype=np.float32), yh_va_sw], axis=0)
-            soft_tr_all = np.concatenate([soft_tr_st, soft_tr_sw], axis=0)
-            soft_va_all = np.concatenate([soft_va_st, soft_va_sw], axis=0)
+            def _build_f(b_dict, ms_st, ms_sw, e_st, e_sw, inc_alpha: bool, inc_kl: bool):
+                f_tr_st = build_ten_features_v2(b_dict["p_st"], ms_st, b_dict["gu_st"], b_dict["gv_st"], b_dict["ry_st"], b_dict["ig_st"], b_dict["iv_st"], eeg_btc=e_st, include_alpha=inc_alpha, include_kl=inc_kl)
+                f_tr_sw = build_ten_features_v2(b_dict["p_sw"], ms_sw, b_dict["gu_sw"], b_dict["gv_sw"], b_dict["ry_sw"], b_dict["ig_sw"], b_dict["iv_sw"], eeg_btc=e_sw, include_alpha=inc_alpha, include_kl=inc_kl)
+                return f_tr_st, f_tr_sw
 
-            # ARM 1: 16-dim TEN baseline
-            ten16_tr = np.concatenate([
-                build_ten_features(p_tr_st, ms_tr_st, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr),
-                build_ten_features(p_tr_sw, ms_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw),
-            ], axis=0)
-            ten16_va = np.concatenate([
-                build_ten_features(p_va_st, ms_va_st, gu_va, gv_va, ry_va, ig_va, iv_va),
-                build_ten_features(p_va_sw, ms_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw),
-            ], axis=0)
-            ten16_te_st = build_ten_features(p_te_st, ms_te_st, gu_te, gv_te, ry_te, ig_te, iv_te)
-            ten16_te_sw = build_ten_features(p_te_sw, ms_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw)
+            def _eval_ten_arm(
+                inc_alpha: bool, inc_kl: bool, soft_tgts: bool, use_crf: bool,
+                ms_pack, e_tr_s, e_tr_w, e_va_s, e_va_w, e_te_s, e_te_w,
+            ):
+                ms_tr_s, ms_tr_w, ms_va_s, ms_va_w, ms_te_s, ms_te_w = ms_pack
+                ftr_s, ftr_w = _build_f(tr_b, ms_tr_s, ms_tr_w, e_tr_s, e_tr_w, inc_alpha, inc_kl)
+                fva_s, fva_w = _build_f(va_b, ms_va_s, ms_va_w, e_va_s, e_va_w, inc_alpha, inc_kl)
+                fte_s, fte_w = _build_f(te_b, ms_te_s, ms_te_w, e_te_s, e_te_w, inc_alpha, inc_kl)
+                x_tr_c, x_va_c = np.concatenate([ftr_s, ftr_w], axis=0), np.concatenate([fva_s, fva_w], axis=0)
+                if soft_tgts:
+                    mod = _train_ten_v2_fold(x_tr_c, soft_tr, yh_tr, x_va_c, soft_va, yh_va, device=dev, use_crf=use_crf, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
+                else:
+                    mod = s104._train_ten_fold(x_tr_c, yd_tr, yh_tr, x_va_c, yd_va, yh_va, device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
+                with torch.no_grad():
+                    z_sp = float(np.max(np.abs(mod(torch.zeros((2, 60, k_cand, x_tr_c.shape[-1]), device=dev))["dest_probs"].cpu().numpy() - 0.25)))
+                    o_s = mod(torch.from_numpy(fte_s).to(dev))
+                    o_w = mod(torch.from_numpy(fte_w).to(dev))
+                return z_sp, o_s["hazard_prob"].cpu().numpy(), o_s["dest_probs"].cpu().numpy(), o_w["hazard_prob"].cpu().numpy(), o_w["dest_probs"].cpu().numpy()
 
-            m_arm1 = s104._train_ten_fold(ten16_tr, yd_tr_all, yh_tr_all, ten16_va, yd_va_all, yh_va_all, device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
-            with torch.no_grad():
-                z1 = float(np.max(np.abs(m_arm1(torch.zeros((2, 60, k_cand, TEN_FEATURE_DIM), device=dev))["dest_probs"].cpu().numpy() - 0.25)))
-                o1_st = m_arm1(torch.from_numpy(ten16_te_st).to(dev))
-                o1_sw = m_arm1(torch.from_numpy(ten16_te_sw).to(dev))
-            arm1_st, arm1_st_s, arm1_st_u = _roll_5state_full(p_te_st, o1_st["hazard_prob"].cpu().numpy(), o1_st["dest_probs"].cpu().numpy(), use_sprt=False)
-            arm1_sw, arm1_sw_s, arm1_sw_u = _roll_5state_full(p_te_sw, o1_sw["hazard_prob"].cpu().numpy(), o1_sw["dest_probs"].cpu().numpy(), use_sprt=False)
+            mb_pack = (mb_tr_st, mb_tr_sw, mb_va_st, mb_va_sw, mb_te_st, mb_te_sw)
+            mw_pack = (mw_tr_st, mw_tr_sw, mw_va_st, mw_va_sw, mw_te_st, mw_te_sw)
+            md_pack = (md_tr_st, md_tr_sw, md_va_st, md_va_sw, md_te_st, md_te_sw)
 
-            # ARM 2: + Alpha-drop + 1s/10s KL (18-dim) + 3-phase Carta + 2-state CRF
-            ten18_tr = np.concatenate([
-                build_ten_features_v2(p_tr_st, ms_tr_st, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr, eeg_btc=eeg_tr),
-                build_ten_features_v2(p_tr_sw, ms_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw, eeg_btc=eeg_tr_sw),
-            ], axis=0)
-            ten18_va = np.concatenate([
-                build_ten_features_v2(p_va_st, ms_va_st, gu_va, gv_va, ry_va, ig_va, iv_va, eeg_btc=eeg_va),
-                build_ten_features_v2(p_va_sw, ms_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw, eeg_btc=eeg_va_sw),
-            ], axis=0)
-            ten18_te_st = build_ten_features_v2(p_te_st, ms_te_st, gu_te, gv_te, ry_te, ig_te, iv_te, eeg_btc=eeg_te)
-            ten18_te_sw = build_ten_features_v2(p_te_sw, ms_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw, eeg_btc=eeg_te_sw)
+            zA, hsA, qsA, hwA, qwA = _eval_ten_arm(False, False, False, False, mb_pack, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+            zB, hsB, qsB, hwB, qwB = _eval_ten_arm(True,  False, False, False, mb_pack, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+            zC, hsC, qsC, hwC, qwC = _eval_ten_arm(True,  True,  False, False, mb_pack, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+            zD, hsD, qsD, hwD, qwD = _eval_ten_arm(True,  True,  True,  False, mb_pack, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+            zE, hsE, qsE, hwE, qwE = _eval_ten_arm(True,  True,  True,  True,  mb_pack, tr_b["e_st"], tr_b["e_sw"], va_b["e_st"], va_b["e_sw"], te_b["e_st"], te_b["e_sw"])
+            zF, hsF, qsF, hwF, qwF = _eval_ten_arm(True,  True,  True,  True,  mw_pack, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"])
+            zG, hsG, qsG, hwG, qwG = _eval_ten_arm(True,  True,  True,  True,  md_pack, tr_b["e_wh30"], tr_b["e_sw_wh"], va_b["e_wh30"], va_b["e_sw_wh"], te_b["e_wh30"], te_b["e_sw_wh"])
 
-            m_arm2 = _train_ten_v2_fold(ten18_tr, soft_tr_all, yh_tr_all, ten18_va, soft_va_all, yh_va_all, device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
-            with torch.no_grad():
-                z2 = float(np.max(np.abs(m_arm2(torch.zeros((2, 60, k_cand, TEN_V2_FEATURE_DIM), device=dev))["dest_probs"].cpu().numpy() - 0.25)))
-                o2_st = m_arm2(torch.from_numpy(ten18_te_st).to(dev))
-                o2_sw = m_arm2(torch.from_numpy(ten18_te_sw).to(dev))
-            arm2_st, arm2_st_s, arm2_st_u = _roll_5state_full(p_te_st, o2_st["hazard_prob"].cpu().numpy(), o2_st["dest_probs"].cpu().numpy(), use_sprt=False)
-            arm2_sw, arm2_sw_s, arm2_sw_u = _roll_5state_full(p_te_sw, o2_sw["hazard_prob"].cpu().numpy(), o2_sw["dest_probs"].cpu().numpy(), use_sprt=False)
+            def _pack_ctrl(hs, qs, hw, qw, use_seq_llr: bool = False, seq_only: bool = False):
+                st, st_s, st_u = _roll_5state_full(te_b["p_st"], hs, qs, use_seq_llr=use_seq_llr, seq_only=seq_only)
+                sw, sw_s, sw_u = _roll_5state_full(te_b["p_sw"], hw, qw, use_seq_llr=use_seq_llr, seq_only=seq_only)
+                return {"st": st, "sw": sw, "st_s": st_s, "sw_s": sw_s, "st_u": st_u, "sw_u": sw_u, "qw": qw}
 
-            # ARM 3: + causal_whiten_batch_64hz + V2 ea_640 KL distillation on PrefixCausalMultiScaleEEGNet
-            eeg_tr_w_wh = causal_whiten_batch_64hz(eeg_win[tr_idx])
-            eeg_va_w_wh = causal_whiten_batch_64hz(eeg_win[va_idx])
-            ms_dist = _train_distilled_multiscale_eeg(
-                eeg_tr_w_wh, aud_tr_w, y_all[tr_idx], ea640_win[tr_idx],
-                eeg_va_w_wh, aud_va_w, y_all[va_idx],
-                device=dev, epochs=eeg_epochs, batch_size=bs_eeg, seed=seeds[0] + fold_id,
-            )
-            eeg_tr_wh, eeg_tr_sw_wh = causal_whiten_batch_64hz(eeg_tr), causal_whiten_batch_64hz(eeg_tr_sw)
-            eeg_va_wh, eeg_va_sw_wh = causal_whiten_batch_64hz(eeg_va), causal_whiten_batch_64hz(eeg_va_sw)
-            eeg_te_wh, eeg_te_sw_wh = causal_whiten_batch_64hz(eeg_te), causal_whiten_batch_64hz(eeg_te_sw)
-
-            md_tr_st, md_tr_sw = s104._infer_multiscale_eeg(ms_dist, eeg_tr_wh, aud_tr, dev), s104._infer_multiscale_eeg(ms_dist, eeg_tr_sw_wh, aud_tr_sw, dev)
-            md_va_st, md_va_sw = s104._infer_multiscale_eeg(ms_dist, eeg_va_wh, aud_va, dev), s104._infer_multiscale_eeg(ms_dist, eeg_va_sw_wh, aud_va_sw, dev)
-            md_te_st, md_te_sw = s104._infer_multiscale_eeg(ms_dist, eeg_te_wh, aud_te, dev), s104._infer_multiscale_eeg(ms_dist, eeg_te_sw_wh, aud_te_sw, dev)
-
-            ten18d_tr = np.concatenate([
-                build_ten_features_v2(p_tr_st, md_tr_st, gu_tr, gv_tr, ry_tr, ig_tr, iv_tr, eeg_btc=eeg_tr_wh),
-                build_ten_features_v2(p_tr_sw, md_tr_sw, gu_tr_sw, gv_tr_sw, ry_tr_sw, ig_tr_sw, iv_tr_sw, eeg_btc=eeg_tr_sw_wh),
-            ], axis=0)
-            ten18d_va = np.concatenate([
-                build_ten_features_v2(p_va_st, md_va_st, gu_va, gv_va, ry_va, ig_va, iv_va, eeg_btc=eeg_va_wh),
-                build_ten_features_v2(p_va_sw, md_va_sw, gu_va_sw, gv_va_sw, ry_va_sw, ig_va_sw, iv_va_sw, eeg_btc=eeg_va_sw_wh),
-            ], axis=0)
-            ten18d_te_st = build_ten_features_v2(p_te_st, md_te_st, gu_te, gv_te, ry_te, ig_te, iv_te, eeg_btc=eeg_te_wh)
-            ten18d_te_sw = build_ten_features_v2(p_te_sw, md_te_sw, gu_te_sw, gv_te_sw, ry_te_sw, ig_te_sw, iv_te_sw, eeg_btc=eeg_te_sw_wh)
-
-            m_arm3 = _train_ten_v2_fold(ten18d_tr, soft_tr_all, yh_tr_all, ten18d_va, soft_va_all, yh_va_all, device=dev, epochs=ten_epochs, batch_size=128, seed=seeds[0] + fold_id)
-            with torch.no_grad():
-                z3 = float(np.max(np.abs(m_arm3(torch.zeros((2, 60, k_cand, TEN_V2_FEATURE_DIM), device=dev))["dest_probs"].cpu().numpy() - 0.25)))
-                o3_st = m_arm3(torch.from_numpy(ten18d_te_st).to(dev))
-                o3_sw = m_arm3(torch.from_numpy(ten18d_te_sw).to(dev))
-            hz3_st, q3_st = o3_st["hazard_prob"].cpu().numpy(), o3_st["dest_probs"].cpu().numpy()
-            hz3_sw, q3_sw = o3_sw["hazard_prob"].cpu().numpy(), o3_sw["dest_probs"].cpu().numpy()
-
-            arm3_st, arm3_st_s, arm3_st_u = _roll_5state_full(p_te_st, hz3_st, q3_st, use_sprt=False)
-            arm3_sw, arm3_sw_s, arm3_sw_u = _roll_5state_full(p_te_sw, hz3_sw, q3_sw, use_sprt=False)
-
-            # ARM 4: + SPRT + Asymmetric Gain Controller
-            arm4_st, arm4_st_s, arm4_st_u = _roll_5state_full(p_te_st, hz3_st, q3_st, use_sprt=True)
-            arm4_sw, arm4_sw_s, arm4_sw_u = _roll_5state_full(p_te_sw, hz3_sw, q3_sw, use_sprt=True)
+            arms_out = {
+                "06A_base_ten": _pack_ctrl(hsA, qsA, hwA, qwA),
+                "06B_alpha_db": _pack_ctrl(hsB, qsB, hwB, qwB),
+                "06C_short_long_kl": _pack_ctrl(hsC, qsC, hwC, qwC),
+                "06D_soft_dest_3phase": _pack_ctrl(hsD, qsD, hwD, qwD),
+                "06E_binary_crf": _pack_ctrl(hsE, qsE, hwE, qwE),
+                "06F_causal_whiten": _pack_ctrl(hsF, qsF, hwF, qwF),
+                "06G_v2_distill": _pack_ctrl(hsG, qsG, hwG, qwG),
+                "06H_seq_llr_only": _pack_ctrl(hsG, qsG, hwG, qwG, use_seq_llr=True, seq_only=True),
+                "06I_combined_ctrl": _pack_ctrl(hsG, qsG, hwG, qwG, use_seq_llr=True, seq_only=False),
+            }
 
             if dev.type == "cuda" and stream_obj is not None:
                 stream_obj.synchronize()
 
             fold_results[fi] = {
-                "arms": {
-                    "arm1_v3_ten_base": {"st": arm1_st, "sw": arm1_sw, "st_s": arm1_st_s, "sw_s": arm1_sw_s, "st_u": arm1_st_u, "sw_u": arm1_sw_u},
-                    "arm2_alpha_crf_3phase": {"st": arm2_st, "sw": arm2_sw, "st_s": arm2_st_s, "sw_s": arm2_sw_s, "st_u": arm2_st_u, "sw_u": arm2_sw_u},
-                    "arm3_whiten_distill": {"st": arm3_st, "sw": arm3_sw, "st_s": arm3_st_s, "sw_s": arm3_sw_s, "st_u": arm3_st_u, "sw_u": arm3_sw_u},
-                    "arm4_sprt_asym_gain": {"st": arm4_st, "sw": arm4_sw, "st_s": arm4_st_s, "sw_s": arm4_sw_s, "st_u": arm4_st_u, "sw_u": arm4_sw_u},
-                },
-                "ms_base_te_st": ms_te_st,
-                "ms_dist_te_st": md_te_st,
-                "zero_spread": max(z1, z2, z3),
-                "y_te": y_te, "s_te": s_te, "h_te_sw": h_te_sw,
+                "arms": arms_out,
+                "ms_base_te_st": mb_te_st, "ms_wh_te_st": mw_te_st, "ms_dist_te_st": md_te_st,
+                "zero_spread": max(zA, zB, zC, zD, zE, zF, zG),
+                "y_te": te_b["y"], "s_te": te_b["s"], "h_te_sw": te_b["h_sw"],
             }
             s80._log(f"[{regime_name.upper()}] Fold {fi + 1}/{len(splits)} ({dev_str}) done ({time.perf_counter() - t_fold0:.1f}s)")
 
@@ -532,43 +583,54 @@ def run_exp06_regime(
     h_sw_cat = np.concatenate([fr["h_te_sw"] for fr in fold_results if fr is not None])
     zero_spread = max(fr["zero_spread"] for fr in fold_results if fr is not None)
 
-    ms_base_st = np.concatenate([fr["ms_base_te_st"] for fr in fold_results if fr is not None], axis=0)
-    ms_dist_st = np.concatenate([fr["ms_dist_te_st"] for fr in fold_results if fr is not None], axis=0)
-    eeg_1s_base = float(np.mean(ms_base_st[:, 20:, :, 1].argmax(axis=-1) == y_te_cat[:, None]))
-    eeg_10s_base = float(np.mean(ms_base_st[:, 20:, :, 4].argmax(axis=-1) == y_te_cat[:, None]))
-    eeg_1s_dist = float(np.mean(ms_dist_st[:, 20:, :, 1].argmax(axis=-1) == y_te_cat[:, None]))
-    eeg_10s_dist = float(np.mean(ms_dist_st[:, 20:, :, 4].argmax(axis=-1) == y_te_cat[:, None]))
+    mb_cat = np.concatenate([fr["ms_base_te_st"] for fr in fold_results if fr is not None], axis=0)
+    mw_cat = np.concatenate([fr["ms_wh_te_st"] for fr in fold_results if fr is not None], axis=0)
+    md_cat = np.concatenate([fr["ms_dist_te_st"] for fr in fold_results if fr is not None], axis=0)
 
     summary: dict[str, Any] = {
         "zero_all_max_spread": zero_spread,
         "eeg_steady_4w": {
-            "base_1s": eeg_1s_base, "base_10s": eeg_10s_base,
-            "distilled_1s": eeg_1s_dist, "distilled_10s": eeg_10s_dist,
+            "base_1s": float(np.mean(mb_cat[:, 20:, :, 1].argmax(axis=-1) == y_te_cat[:, None])),
+            "base_10s": float(np.mean(mb_cat[:, 20:, :, 4].argmax(axis=-1) == y_te_cat[:, None])),
+            "whiten_1s": float(np.mean(mw_cat[:, 20:, :, 1].argmax(axis=-1) == y_te_cat[:, None])),
+            "whiten_10s": float(np.mean(mw_cat[:, 20:, :, 4].argmax(axis=-1) == y_te_cat[:, None])),
+            "distill_1s": float(np.mean(md_cat[:, 20:, :, 1].argmax(axis=-1) == y_te_cat[:, None])),
+            "distill_10s": float(np.mean(md_cat[:, 20:, :, 4].argmax(axis=-1) == y_te_cat[:, None])),
         },
         "arms": {},
     }
-    k_cand = int(ms_base_st.shape[2])
+    k_cand = int(mb_cat.shape[2])
     for aname in arm_names:
         st_arr = np.concatenate([fr["arms"][aname]["st"] for fr in fold_results if fr is not None], axis=0)
         sw_arr = np.concatenate([fr["arms"][aname]["sw"] for fr in fold_results if fr is not None], axis=0)
         sw_s = np.concatenate([fr["arms"][aname]["sw_s"] for fr in fold_results if fr is not None], axis=0)
         sw_u = np.concatenate([fr["arms"][aname]["sw_u"] for fr in fold_results if fr is not None], axis=0)
+        qw_arr = np.concatenate([fr["arms"][aname]["qw"] for fr in fold_results if fr is not None], axis=0)
+
         m = compute_event_switch_metrics(st_arr, y_te_cat, sw_arr, y_te_cat, h_sw_cat)
         ci_lo, ci_hi = s103._subject_bootstrap_ci(st_arr, y_te_cat, s_te_cat, n_boot=500, seed=seeds[0])
         g_sym = simulate_gain_trajectory(st_arr, k_cand=k_cand)
         g_asym = simulate_asymmetric_gain_trajectory(sw_arr, sw_s, sw_u, y_post=y_te_cat, h_switch=h_sw_cat, k_cand=k_cand)
+
+        # Transition-only destination accuracy over [h_sw, h_sw + 6)
+        trans_hits = [
+            float(qw_arr[i, int(h_sw_cat[i]) : min(60, int(h_sw_cat[i]) + 6)].argmax(axis=-1) == int(y_te_cat[i]))
+            if False else np.mean(qw_arr[i, int(h_sw_cat[i]) : min(60, int(h_sw_cat[i]) + 6)].argmax(axis=-1) == int(y_te_cat[i]))
+            for i in range(len(y_te_cat))
+        ]
+        m["dest_acc_transition_only"] = float(np.mean(trans_hits))
         m["steady_30s_ci95_lo"] = ci_lo
         m["steady_30s_ci95_hi"] = ci_hi
         m["sym_step_db"] = g_sym["mean_max_channel_gain_step_db_per_hop"]
         m["asym_step_db"] = g_asym["mean_max_channel_gain_step_db_per_hop"]
-        m["time_to_release_p50_sec"] = g_asym["time_to_release_p50_sec"]
+        m["new_target_gain_release_p50_sec"] = g_asym["new_target_gain_release_p50_sec"]
         m["release_miss_rate"] = g_asym["release_miss_rate"]
         summary["arms"][aname] = m
     return summary
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="EXP-06 Controlled Switching Ablation")
+    p = argparse.ArgumentParser(description="EXP-06A-I Controlled One-Factor-at-a-Time Switching Ablation")
     p.add_argument("--b2-npz", type=Path, required=True)
     p.add_argument("--mh-oof", type=Path, required=True)
     p.add_argument("--oof-npz", type=Path, required=True)
@@ -619,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
     for rname in regimes:
         splits = s99._build_loto_splits(manifest) if rname == "loto" else s99._build_loso_splits(subjects, args.loso_group_size)
         cdir = s100.resolve_ckpt_dir(args.v3_ckpt_dir, rname, regimes)
-        s80._log(f"[{rname.upper()}] Running EXP-06 controlled switching ablation...")
+        s80._log(f"[{rname.upper()}] Running EXP-06A-I controlled switching ablation...")
         res = run_exp06_regime(
             regime_name=rname, splits=splits, eeg_win=eeg_win, aud_win=aud_win, ea640_win=ea_np[640],
             g_unit_win=g_unit_win, g_val_win=g_val_win, ry_win=ry_win, ig_yaw_win=ig_yaw_win, iv_win=iv_win,
@@ -629,12 +691,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["regimes"][rname] = res
         es = res["eeg_steady_4w"]
-        print(f"\n=== EXP-06 SWITCHING ABLATION [{rname.upper()}] (zero_all={res['zero_all_max_spread']:.2e} | EEG 1s/10s: {es['base_1s']:.3f}/{es['base_10s']:.3f} -> dist {es['distilled_1s']:.3f}/{es['distilled_10s']:.3f}) ===")
+        print(f"\n=== EXP-06A-I ABLATION [{rname.upper()}] (zero_all={res['zero_all_max_spread']:.2e} | EEG 1s/10s: base={es['base_1s']:.3f}/{es['base_10s']:.3f} wh={es['whiten_1s']:.3f}/{es['whiten_10s']:.3f} dist={es['distill_1s']:.3f}/{es['distill_10s']:.3f}) ===")
         for aname, av in res["arms"].items():
             print(
-                f"  {aname:23s} | 30s={av['steady_30s_acc']:.3f}[{av['steady_30s_ci95_lo']:.2f},{av['steady_30s_ci95_hi']:.2f}] "
-                f"| DebFA={av['debounced_fa_per_hr']:5.1f} | Miss={av['miss_rate']*100:4.1f}% P50={av['p50_latency_sec']:4.2f}s "
-                f"| RelP50={av['time_to_release_p50_sec']:4.2f}s (RelMiss={av['release_miss_rate']*100:4.1f}%) | SymStep={av['sym_step_db']:.3f}"
+                f"  {aname:21s} | 30s={av['steady_30s_acc']:.3f}[{av['steady_30s_ci95_lo']:.2f},{av['steady_30s_ci95_hi']:.2f}] "
+                f"| TrDest={av['dest_acc_transition_only']:.3f} | DebFA={av['debounced_fa_per_hr']:5.1f} "
+                f"| Miss={av['miss_rate']*100:4.1f}% P50={av['p50_latency_sec']:4.2f}s | RelP50={av['new_target_gain_release_p50_sec']:4.2f}s"
             )
 
     out_json = args.out_dir / "exp06_switching_ablation.json"

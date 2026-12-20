@@ -445,10 +445,11 @@ class DestinationAwareHMMController:
         min_hold_hops: int = 3,
         anchor_hops: int = 4,
         max_uncertainty: float = 0.985,
-        use_sprt: bool = False,
+        use_seq_llr: bool = False,
+        seq_only: bool = False,
         rho_llr: float = 0.85,
         beta_q: float = 0.50,
-        sprt_thresh: float = 2.2,
+        llr_thresh: float = 2.2,
     ) -> None:
         self.k_cand = int(k_cand)
         self.base_hazard = float(np.clip(base_hazard, 0.0, 0.99))
@@ -459,10 +460,11 @@ class DestinationAwareHMMController:
         self.min_hold_hops = max(0, int(min_hold_hops))
         self.anchor_hops = max(1, int(anchor_hops))
         self.max_uncertainty = float(max_uncertainty)
-        self.use_sprt = bool(use_sprt)
+        self.use_seq_llr = bool(use_seq_llr)
+        self.seq_only = bool(seq_only)
         self.rho_llr = float(np.clip(rho_llr, 0.0, 0.999))
         self.beta_q = float(max(0.0, beta_q))
-        self.sprt_thresh = float(max(0.1, sprt_thresh))
+        self.llr_thresh = float(max(0.1, llr_thresh))
         self.reset()
 
     def reset(self) -> None:
@@ -530,16 +532,16 @@ class DestinationAwareHMMController:
             return {"state": self.state.name, "selected": self.current_candidate, "change": changed}
 
         if cand != self.current_candidate:
-            if self.use_sprt:
+            if self.use_seq_llr:
                 cur = self.current_candidate
                 step_llr = np.log(ps / ps[cur]) + self.beta_q * np.log(qd / qd[cur])
                 self.llr = np.clip(self.rho_llr * self.llr + step_llr, -4.0, 8.0)
                 self.llr[cur] = 0.0
-            if self.hops_since_switch >= self.min_hold_hops and (
-                hz >= self.progress_threshold
-                or self.post[cand] > self.post[self.current_candidate] + 0.08
-                or (self.use_sprt and self.llr[cand] >= self.sprt_thresh)
-            ):
+            hmm_confirm = (not self.seq_only) and (
+                hz >= self.progress_threshold or self.post[cand] > self.post[self.current_candidate] + 0.08
+            )
+            llr_confirm = self.use_seq_llr and (self.llr[cand] >= self.llr_thresh)
+            if self.hops_since_switch >= self.min_hold_hops and (hmm_confirm or llr_confirm):
                 self.current_candidate = cand
                 self.hops_since_switch = 0
                 self.llr[:] = 0.0
@@ -548,13 +550,13 @@ class DestinationAwareHMMController:
             self.state = TransitionState.IN_PROGRESS if hz >= self.progress_threshold else TransitionState.SUSPECTED
             return {"state": self.state.name, "selected": self.current_candidate, "suspect": cand, "change": False}
 
-        if self.use_sprt:
+        if self.use_seq_llr:
             cur = self.current_candidate
             step_llr = np.log(ps / ps[cur]) + self.beta_q * np.log(qd / qd[cur])
             self.llr = np.clip(self.rho_llr * self.llr + step_llr, -4.0, 8.0)
             self.llr[cur] = 0.0
             best_other = int(np.argmax(self.llr))
-            if best_other != cur and self.hops_since_switch >= self.min_hold_hops and self.llr[best_other] >= self.sprt_thresh:
+            if best_other != cur and self.hops_since_switch >= self.min_hold_hops and self.llr[best_other] >= self.llr_thresh:
                 self.current_candidate = best_other
                 self.hops_since_switch = 0
                 self.llr[:] = 0.0
@@ -655,7 +657,7 @@ def simulate_asymmetric_gain_trajectory(
     if sel.ndim != 2 or sel.shape[0] == 0 or sel.shape[1] == 0:
         return {
             "mean_max_channel_gain_step_db_per_hop": 0.0,
-            "time_to_release_p50_sec": float("nan"),
+            "new_target_gain_release_p50_sec": float("nan"),
             "release_miss_rate": 0.0,
         }
     max_steps: list[float] = []
@@ -688,7 +690,7 @@ def simulate_asymmetric_gain_trajectory(
                 rel_misses += 1
     return {
         "mean_max_channel_gain_step_db_per_hop": float(np.mean(max_steps)),
-        "time_to_release_p50_sec": float(np.median(rel_lats)) if rel_lats else float("nan"),
+        "new_target_gain_release_p50_sec": float(np.median(rel_lats)) if rel_lats else float("nan"),
         "release_miss_rate": float(rel_misses / max(1, sel.shape[0])) if y_post is not None else 0.0,
     }
 

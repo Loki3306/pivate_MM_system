@@ -14,6 +14,7 @@ import time
 from typing import Any, Sequence
 
 import numpy as np
+from scipy.signal import butter, sosfilt, sosfilt_zi
 import torch
 
 from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
@@ -69,12 +70,26 @@ def _compute_gaze_imu_onset(
 
 
 class CausalZOHGazeTracker:
-    """Strictly causal sample-by-sample ZOH tracker producing 64 Hz `[gx, gy, gz, valid]`."""
+    """Strictly causal sample-by-sample ZOH + 10 Hz Butterworth LP tracker producing 64 Hz `[gx, gy, gz, valid]`."""
 
-    def __init__(self, *, fs_out: float = 64.0, max_hold_sec: float = 0.06, ring_capacity_sec: float = 35.0) -> None:
+    def __init__(
+        self,
+        *,
+        fs_out: float = 64.0,
+        max_hold_sec: float = 0.5,
+        lp_hz: float = 10.0,
+        ring_capacity_sec: float = 35.0,
+    ) -> None:
         self.fs_out = float(fs_out)
         self.dt_out = 1.0 / self.fs_out
         self.max_hold_sec = float(max_hold_sec)
+        self.lp_hz = float(lp_hz)
+        if 0.0 < self.lp_hz < 0.5 * self.fs_out:
+            self._lp_sos = butter(2, self.lp_hz / (0.5 * self.fs_out), btype="low", output="sos")
+            self._lp_zi_unit = sosfilt_zi(self._lp_sos)
+        else:
+            self._lp_sos = None
+            self._lp_zi_unit = None
         cap = max(1280, int(round(ring_capacity_sec * self.fs_out)))
         self.ring = RingBuffer2D(capacity=cap, n_channels=4, dtype=np.float32)
         self.reset()
@@ -84,16 +99,27 @@ class CausalZOHGazeTracker:
         self._last_t: float | None = None
         self._last_valid_t: float | None = None
         self._last_xyz = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        self._lp_zi = np.zeros((self._lp_sos.shape[0], 2, 3), dtype=np.float64) if self._lp_sos is not None else None
+        self._lp_active = False
         self._next_k = 0
 
     def push_samples(self, t_rel: np.ndarray, gaze3d_xyz: np.ndarray, valid: np.ndarray) -> None:
         t_arr = np.asarray(t_rel, dtype=np.float64).reshape(-1)
         g_arr = np.asarray(gaze3d_xyz, dtype=np.float32).reshape(-1, 3)
         v_arr = np.asarray(valid, dtype=bool).reshape(-1)
+        if len(t_arr) == 0:
+            return
+        fin_t = np.isfinite(t_arr)
+        if not np.all(fin_t):
+            t_arr, g_arr, v_arr = t_arr[fin_t], g_arr[fin_t], v_arr[fin_t]
+        if len(t_arr) > 1 and np.any(np.diff(t_arr) < 0):
+            order = np.argsort(t_arr, kind="mergesort")
+            t_arr, g_arr, v_arr = t_arr[order], g_arr[order], v_arr[order]
         for ti, gi, vi in zip(t_arr, g_arr, v_arr):
             if self._last_t is not None and ti <= self._last_t - 1e-6:
                 continue
-            self._emit_until(float(ti))
+            if ti >= 0.0:
+                self._emit_until(float(ti))
             if vi and np.all(np.isfinite(gi)):
                 norm = float(np.linalg.norm(gi))
                 if norm > 1e-6:
@@ -108,15 +134,21 @@ class CausalZOHGazeTracker:
                 self._last_valid_t is not None
                 and (tg - self._last_valid_t) <= self.max_hold_sec + 1e-9
             )
-            row = np.array(
-                [
-                    self._last_xyz[0] if is_fresh else 0.0,
-                    self._last_xyz[1] if is_fresh else 0.0,
-                    self._last_xyz[2] if is_fresh else 0.0,
-                    1.0 if is_fresh else 0.0,
-                ],
-                dtype=np.float32,
-            )
+            if is_fresh:
+                xyz = self._last_xyz.astype(np.float64)
+                if self._lp_sos is not None and self._lp_zi is not None:
+                    if not self._lp_active:
+                        self._lp_zi = self._lp_zi_unit[:, :, np.newaxis] * xyz[np.newaxis, np.newaxis, :]
+                        self._lp_active = True
+                    y, self._lp_zi = sosfilt(self._lp_sos, xyz[None, :], axis=0, zi=self._lp_zi)
+                    xyz = y[0]
+                    nrm = float(np.linalg.norm(xyz))
+                    if nrm > 1e-6:
+                        xyz = xyz / nrm
+                row = np.array([xyz[0], xyz[1], xyz[2], 1.0], dtype=np.float32)
+            else:
+                self._lp_active = False
+                row = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
             self.ring.append(row[None, :])
             self._next_k += 1
 
@@ -137,6 +169,12 @@ class RawDynamicAADPipeline:
         ref_model: RefCAADModel,
         runtime: DynamicAADStreamingRuntime,
         eeg_channels: Sequence[str] = FROZEN_H1B_CHANNELS,
+        eeg_input_channels: Sequence[str] | None = None,
+        eeg_fs_in: int = 500,
+        eeg_notch_hz: float = 60.0,
+        eeg_ref_mode: str = "good_subset_car",
+        eeg_ref_channels: Sequence[str] | None = None,
+        tie_eps: float = 1e-4,
         device: str | torch.device = "cpu",
         window_samples_64hz: int = 640,
         fast_lock_min_sec: float | None = None,
@@ -173,19 +211,28 @@ class RawDynamicAADPipeline:
         self.switch_margin_thresh = float(switch_margin_thresh)
         self.switch_confirm_hops = max(1, int(switch_confirm_hops))
         self.calibrate_subject = bool(calibrate_subject)
+        self.eeg_channels = tuple(eeg_channels)
+        self.tie_eps = float(tie_eps)
         self.calibrator: CausalSubjectCalibrator | None = (
             calibrator
             if calibrator is not None
-            else (CausalSubjectCalibrator(n_channels=6) if self.calibrate_subject else None)
+            else (CausalSubjectCalibrator(n_channels=len(self.eeg_channels)) if self.calibrate_subject else None)
         )
 
-        self.eeg_prep = StatefulCausalEEGPreprocessor(eeg_channels)
+        self.eeg_prep = StatefulCausalEEGPreprocessor(
+            eeg_input_channels if eeg_input_channels is not None else self.eeg_channels,
+            selected_channels=self.eeg_channels,
+            fs_in=int(eeg_fs_in),
+            notch_hz=float(eeg_notch_hz),
+            ref_mode=str(eeg_ref_mode),
+            ref_channels=eeg_ref_channels,
+        )
         self.aud_prep = StatefulCausalGammatonePreprocessor(n_streams=self.n_audio_streams)
         self.imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True)
         self.gaze_tracker = CausalZOHGazeTracker()
 
         cap = max(self.window_samples * 2, 1280)
-        self.eeg_ring = RingBuffer2D(capacity=cap, n_channels=6, dtype=np.float32)
+        self.eeg_ring = RingBuffer2D(capacity=cap, n_channels=len(self.eeg_channels), dtype=np.float32)
         self.aud_rings = [RingBuffer2D(capacity=cap, n_channels=8, dtype=np.float32) for _ in range(self.n_audio_streams)]
 
         self._last_hop_end_64 = 0
@@ -231,7 +278,7 @@ class RawDynamicAADPipeline:
         if self.device.type != "cuda":
             return
         with torch.no_grad():
-            e = torch.zeros((1, self.window_samples, 6), dtype=torch.float32, device=self.device)
+            e = torch.zeros((1, self.window_samples, len(self.eeg_channels)), dtype=torch.float32, device=self.device)
             a = [torch.zeros((1, self.window_samples, 8), dtype=torch.float32, device=self.device) for _ in range(self.n_audio_streams)]
             _ = self.ref_model.forward_candidate_coupling(e, a)
             torch.cuda.synchronize(self.device)
@@ -268,15 +315,23 @@ class RawDynamicAADPipeline:
         covered_until_rel_sec: float | None = None,
     ) -> float:
         t0 = time.perf_counter()
+        t_arr = np.asarray(t_rel, dtype=np.float64).reshape(-1)
+        a_arr = np.asarray(acc_mps2, dtype=np.float64).reshape(-1, 3)
+        g_arr = np.asarray(gyro_dps, dtype=np.float64).reshape(-1, 3)
+        fin = np.isfinite(t_arr) & np.all(np.isfinite(a_arr), axis=1) & np.all(np.isfinite(g_arr), axis=1)
+        t_arr, a_arr, g_arr = t_arr[fin], a_arr[fin], g_arr[fin]
+        if len(t_arr) > 1 and np.any(np.diff(t_arr) < 0):
+            order = np.argsort(t_arr, kind="mergesort")
+            t_arr, a_arr, g_arr = t_arr[order], a_arr[order], g_arr[order]
         with self._sensor_lock:
-            self.imu_prep.push_cleaned_samples(t_rel, acc_mps2, gyro_dps, covered_until_rel_sec=covered_until_rel_sec)
-            vqf = getattr(self.imu_prep, "vqf", None)
-            if vqf is not None:
-                for ti, ai, gi in zip(t_rel, acc_mps2, gyro_dps):
-                    ai_arr = np.asarray(ai, dtype=np.float64)
-                    gi_arr = np.asarray(gi, dtype=np.float64)
-                    if np.isfinite(ti) and np.all(np.isfinite(ai_arr)) and np.all(np.isfinite(gi_arr)):
-                        vqf.update(float(ti), ai_arr, gi_arr)
+            if len(t_arr) > 0:
+                self.imu_prep.push_cleaned_samples(t_arr, a_arr, g_arr, covered_until_rel_sec=covered_until_rel_sec)
+                vqf = getattr(self.imu_prep, "vqf", None)
+                if vqf is not None:
+                    for ti, ai, gi in zip(t_arr, a_arr, g_arr):
+                        vqf.update(float(ti), ai, gi)
+            elif covered_until_rel_sec is not None:
+                self.imu_prep.push_cleaned_samples(t_arr, a_arr, g_arr, covered_until_rel_sec=covered_until_rel_sec)
             ms = (time.perf_counter() - t0) * 1000.0
             self._gaze_imu_dsp_ms_accum += ms
         return ms
@@ -590,8 +645,17 @@ class RawDynamicAADPipeline:
         probs_list = [round(float(x), 4) for x in np.asarray(rt_res.get("posterior", rt_res["probs"])).tolist()]
         k_act_out = len(detections) if (detections and 1 <= len(detections) <= self.n_audio_streams) else self.n_audio_streams
         probs_act = np.asarray(rt_res.get("posterior", rt_res["probs"]), dtype=np.float64)[:k_act_out]
-        if probs_act.size > 0 and np.all(np.isfinite(probs_act)):
-            self._prev_long_winner = int(np.argmax(probs_act))
+        is_tie_abstain = False
+        chosen_spk = ctrl.get("active_source_id")
+        if probs_act.size >= 2 and np.all(np.isfinite(probs_act)):
+            sorted_p = np.sort(probs_act)
+            if float(sorted_p[-1] - sorted_p[-2]) <= self.tie_eps:
+                is_tie_abstain = True
+                chosen_spk = None
+            else:
+                self._prev_long_winner = int(np.argmax(probs_act))
+        elif probs_act.size == 1 and np.all(np.isfinite(probs_act)):
+            self._prev_long_winner = 0
         ag_list = [round(float(x), 4) for x in np.asarray(rt_res["alpha_gaze"]).tolist()]
         ai_list = [round(float(x), 4) for x in np.asarray(rt_res["alpha_imu"]).tolist()]
         return {
@@ -600,10 +664,11 @@ class RawDynamicAADPipeline:
             "hop_id": int(rt_res["hop_id"]),
             "active_k": int(rt_res["active_k"]),
             "switch_reset": bool(switch_triggered),
+            "is_tie_abstain": bool(is_tie_abstain),
             "changepoint_prob": round(float(rt_res.get("changepoint_prob", 0.0)), 4),
             "switch_prob": round(float(rt_res.get("switch_prob", 0.0)), 4),
             "vad_frozen": bool(rt_res.get("vad_frozen", False)),
-            "chosen_speaker": ctrl.get("active_source_id"),
+            "chosen_speaker": chosen_spk,
             "probs": probs_list,
             "margin": float(ctrl.get("margin", 0.0)),
             "norm_certainty": float(ctrl.get("norm_certainty", 0.0)),

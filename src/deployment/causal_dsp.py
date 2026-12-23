@@ -403,51 +403,71 @@ class _CausalBadChannelTracker500Hz:
 
 
 class StatefulCausalEEGPreprocessor:
-    """Stateful causal 6-channel EEG preprocessor (`500 Hz -> 64 Hz`).
+    """Stateful causal multi-channel EEG preprocessor (`fs_in -> 64 Hz`).
 
     Pipeline:
-    1. Subset/reorder incoming channels strictly to `FC5, T7, CP5, FC6, T8, CP6`.
-    2. Stateful 60 Hz IIR notch (`Q=30`, persistent `zi`).
-    3. Stateful 1-40 Hz 4th-order Butterworth bandpass (persistent `zi`).
-    4. Causal rolling 500 Hz bad-channel tracker (`ADC_CLIP`, flatline, HF diff-MAD).
-    5. Optional pre-anchor filter warm-up (`emit_64hz=False`), then stateful `500 -> 64 Hz`
-       causal polyphase resampling (`span_sec=0.064`, `32 ms` group delay).
-    6. At window readiness: causal `good_subset_car` + causal normalization (`rolling_30s` default).
+    1. Subset/reorder incoming channels strictly to `selected_channels` (default `FROZEN_H1B_CHANNELS`).
+    2. Optional montage-independent referencing (`external_mastoid` or `fixed_full_scalp_car`)
+       computed from raw channels *before* filtering/resampling.
+    3. Stateful mains IIR notch (`notch_hz`, `Q=30`, persistent `zi`).
+    4. Stateful 1-40 Hz 4th-order Butterworth bandpass (persistent `zi`).
+    5. Causal rolling bad-channel tracker (`ADC_CLIP`, flatline, HF diff-MAD).
+    6. Optional pre-anchor filter warm-up (`emit_64hz=False`), then stateful `fs_in -> 64 Hz`
+       causal polyphase resampling (`span_sec=0.064`).
+    7. At window readiness: referencing (if subset CAR) + causal normalization (`rolling_30s` default).
     """
 
     def __init__(
         self,
         ch_names: Sequence[str] = FROZEN_H1B_CHANNELS,
         *,
+        selected_channels: Sequence[str] | None = None,
         fs_in: int = EEG_FS_RAW,
         fs_out: int = TARGET_FS,
         norm_mode: str = "rolling_30s",
         ref_mode: str = "good_subset_car",
+        ref_channels: Sequence[str] | None = None,
+        notch_hz: float = 60.0,
     ) -> None:
-        if int(fs_in) != EEG_FS_RAW or int(fs_out) != TARGET_FS:
-            raise ValueError(f"Frozen H1b requires EEG {EEG_FS_RAW} -> {TARGET_FS} Hz, got {fs_in} -> {fs_out}")
-        if ref_mode not in ("good_subset_car", "subset_car"):
-            raise ValueError(f"Unsupported streaming ref_mode '{ref_mode}'")
+        if int(fs_in) <= 0 or int(fs_out) != TARGET_FS:
+            raise ValueError(f"Expected positive fs_in and fs_out={TARGET_FS} Hz, got {fs_in} -> {fs_out}")
+        valid_refs = ("good_subset_car", "subset_car", "external_mastoid", "fixed_full_scalp_car")
+        if ref_mode not in valid_refs:
+            raise ValueError(f"Unsupported streaming ref_mode '{ref_mode}', expected one of {valid_refs}")
 
+        target_chs = tuple(FROZEN_H1B_CHANNELS if selected_channels is None else selected_channels)
         upper_to_idx = {str(c).upper(): idx for idx, c in enumerate(ch_names)}
-        missing = [ch for ch in FROZEN_H1B_CHANNELS if ch.upper() not in upper_to_idx]
+        missing = [ch for ch in target_chs if ch.upper() not in upper_to_idx]
         if missing:
-            raise ValueError(f"Missing required H1b EEG channels: {missing}; provided={list(ch_names)}")
-        self._channel_indices = np.array([upper_to_idx[ch.upper()] for ch in FROZEN_H1B_CHANNELS], dtype=np.int64)
+            raise ValueError(f"Missing required EEG channels: {missing}; provided={list(ch_names)}")
+        self._channel_indices = np.array([upper_to_idx[ch.upper()] for ch in target_chs], dtype=np.int64)
         self.input_n_channels = len(ch_names)
-        self.selected_channels = list(FROZEN_H1B_CHANNELS)
+        self.selected_channels = list(target_chs)
         self.n_channels = len(self.selected_channels)
         self.fs_in = int(fs_in)
         self.fs_out = int(fs_out)
         self.ref_mode = ref_mode
         self.norm_mode = norm_mode
+        self.notch_hz = float(notch_hz)
 
-        b_n, a_n = iirnotch(60.0 / (self.fs_in / 2.0), Q=30.0)
-        self._notch_sos = tf2sos(b_n, a_n)  # (1, 6)
+        self._ref_indices: np.ndarray | None = None
+        if ref_mode in ("external_mastoid", "fixed_full_scalp_car"):
+            if not ref_channels:
+                raise ValueError(f"ref_mode='{ref_mode}' requires non-empty ref_channels")
+            missing_ref = [ch for ch in ref_channels if ch.upper() not in upper_to_idx]
+            if missing_ref:
+                raise ValueError(f"Missing reference channels for '{ref_mode}': {missing_ref}")
+            self._ref_indices = np.array([upper_to_idx[ch.upper()] for ch in ref_channels], dtype=np.int64)
+
+        if self.notch_hz > 0.0 and self.notch_hz < (self.fs_in / 2.0):
+            b_n, a_n = iirnotch(self.notch_hz / (self.fs_in / 2.0), Q=30.0)
+            self._notch_sos = tf2sos(b_n, a_n)  # (1, 6)
+        else:
+            self._notch_sos = np.zeros((0, 6), dtype=np.float64)
         nyq = self.fs_in / 2.0
         self._bp_sos = butter(4, [1.0 / nyq, 40.0 / nyq], btype="band", output="sos")  # (4, 6)
 
-        self._notch_zi_unit = sosfilt_zi(self._notch_sos)  # (1, 2)
+        self._notch_zi_unit = sosfilt_zi(self._notch_sos) if len(self._notch_sos) > 0 else np.zeros((0, 2), dtype=np.float64)
         self._bp_zi_unit = sosfilt_zi(self._bp_sos)        # (4, 2)
         self._notch_zi = np.zeros((self._notch_sos.shape[0], 2, self.n_channels), dtype=np.float64)
         self._bp_zi = np.zeros((self._bp_sos.shape[0], 2, self.n_channels), dtype=np.float64)
@@ -482,10 +502,18 @@ class StatefulCausalEEGPreprocessor:
 
         t_f0 = time.perf_counter()
         sub = x[:, self._channel_indices]
-        if not self._notch_initialized:
-            self._notch_zi = self._notch_zi_unit[:, :, np.newaxis] * sub[0][np.newaxis, np.newaxis, :]
-            self._notch_initialized = True
-        y_notch, self._notch_zi = sosfilt(self._notch_sos, sub, axis=0, zi=self._notch_zi)
+        if self._ref_indices is not None:
+            ref_block = x[:, self._ref_indices]
+            ref_sig = np.nanmean(ref_block, axis=1, keepdims=True)
+            ref_sig = np.where(np.isfinite(ref_sig), ref_sig, 0.0)
+            sub = sub - ref_sig
+        if len(self._notch_sos) > 0:
+            if not self._notch_initialized:
+                self._notch_zi = self._notch_zi_unit[:, :, np.newaxis] * sub[0][np.newaxis, np.newaxis, :]
+                self._notch_initialized = True
+            y_notch, self._notch_zi = sosfilt(self._notch_sos, sub, axis=0, zi=self._notch_zi)
+        else:
+            y_notch = sub
         if not self._bp_initialized:
             self._bp_zi = self._bp_zi_unit[:, :, np.newaxis] * y_notch[0][np.newaxis, np.newaxis, :]
             self._bp_initialized = True
@@ -513,6 +541,9 @@ class StatefulCausalEEGPreprocessor:
         """Apply causal `good_subset_car` (or `subset_car`) using only `[T - 10s, T]` bad-channel stats."""
         eeg = np.asarray(eeg_64hz_tc, dtype=np.float64)
         bads = self._bad_tracker.detect_bads(at_sample_500=at_sample_500)
+        if self.ref_mode in ("external_mastoid", "fixed_full_scalp_car"):
+            n_ref = int(len(self._ref_indices)) if self._ref_indices is not None else 0
+            return eeg.astype(np.float32), bads, f"causal_{self.ref_mode}({n_ref}ref)"
         if self.ref_mode == "subset_car":
             out = eeg - eeg.mean(axis=1, keepdims=True)
             return out.astype(np.float32), bads, f"causal_subset_car({self.n_channels}ch)"

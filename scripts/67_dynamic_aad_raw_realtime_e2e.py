@@ -85,17 +85,18 @@ def align_raw_trial_with_timing_json(
         eeg_start_idx = max(0, int(round(eeg_offset_sec * float(eeg_fs_hz))))
         out["eeg_500hz"] = np.asarray(trial_data["eeg_500hz"])[eeg_start_idx:]
 
-    # 2. Tobii Gaze & IMU: Tobii `t = 0` corresponds to `tobii_recording_start_unix`
+    # 2. Tobii Gaze & IMU: Tobii `t = 0` corresponds to `tobii_recording_start_unix`.
+    # Retain `[-0.5, 0.0)` pre-anchor warmup so causal IIR & gyro-bias estimators prime before t=0.
     if tinfo.tobii_recording_start_unix is not None:
         tobii_offset_sec = float(tinfo.anchor_unix - tinfo.tobii_recording_start_unix)
         g_t = np.asarray(trial_data["gaze_t"], dtype=np.float64) - tobii_offset_sec
-        g_keep = g_t >= 0.0
+        g_keep = np.isfinite(g_t) & (g_t >= -0.5)
         out["gaze_t"] = g_t[g_keep]
         out["gaze_xyz"] = np.asarray(trial_data["gaze_xyz"])[g_keep]
         out["gaze_valid"] = np.asarray(trial_data["gaze_valid"])[g_keep]
 
         i_t = np.asarray(trial_data["imu_t"], dtype=np.float64) - tobii_offset_sec
-        i_keep = i_t >= 0.0
+        i_keep = np.isfinite(i_t) & (i_t >= -0.5)
         out["imu_t"] = i_t[i_keep]
         out["imu_acc"] = np.asarray(trial_data["imu_acc"])[i_keep]
         out["imu_gyro"] = np.asarray(trial_data["imu_gyro"])[i_keep]

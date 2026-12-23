@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
 s64 = importlib.import_module("scripts.64_extract_pure_h1b_couple_logits")
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+from src.preprocessing.imu_preprocessing import clean_imu_dataframe
 
 
 def _load_fold_models(
@@ -137,6 +138,7 @@ def _extract_raw_trial_from_hf(
     trial_str: str,
     target_idx: int,
     duration_sec: float,
+    eeg_channels: tuple[str, ...] = ("FC5", "T7", "CP5", "FC6", "T8", "CP6"),
 ) -> dict[str, Any]:
     eeg_pq = hf_root / "data" / "eeg" / f"subject={subj_str}" / f"trial={trial_str}.parquet"
     gaze_pq = hf_root / "data" / "gaze" / f"subject={subj_str}" / f"trial={trial_str}.parquet"
@@ -146,33 +148,42 @@ def _extract_raw_trial_from_hf(
 
     df_eeg = pd.read_parquet(eeg_pq)
     df_gaze = pd.read_parquet(gaze_pq)
-    df_imu = pd.read_parquet(imu_pq)
+    df_imu_raw = pd.read_parquet(imu_pq)
     timing = json.loads(timing_json.read_text(encoding="utf-8"))
 
     col_map = {c.upper(): c for c in df_eeg.columns}
     eeg_cols = []
-    for ch in ("FC5", "T7", "CP5", "FC6", "T8", "CP6"):
-        if ch in col_map:
-            eeg_cols.append(col_map[ch])
-        elif f"CH_{ch}" in col_map:
-            eeg_cols.append(col_map[f"CH_{ch}"])
+    for ch in eeg_channels:
+        if ch.upper() in col_map:
+            eeg_cols.append(col_map[ch.upper()])
+        elif f"CH_{ch.upper()}" in col_map:
+            eeg_cols.append(col_map[f"CH_{ch.upper()}"])
         else:
             raise KeyError(f"Missing EEG channel {ch} in {eeg_pq}: {list(df_eeg.columns)}")
-    eeg_6 = np.nan_to_num(df_eeg[eeg_cols].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    eeg_sel = np.nan_to_num(df_eeg[eeg_cols].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
-    gaze_t = df_gaze["t"].to_numpy(dtype=np.float64)
-    gaze_xyz = df_gaze[["gaze3d_x", "gaze3d_y", "gaze3d_z"]].to_numpy(dtype=np.float32)
+    # Clean Gaze (finite t, mergesort monotonic, dedup) matching src/data/gaze_loader.py
+    gt_raw = df_gaze["t"].to_numpy(dtype=np.float64)
+    g_fin = np.isfinite(gt_raw)
+    df_gaze_clean = df_gaze.loc[g_fin].copy()
+    if len(df_gaze_clean) > 1:
+        df_gaze_clean = df_gaze_clean.sort_values("t", kind="mergesort").drop_duplicates(subset=["t"], keep="last")
+    gaze_t = df_gaze_clean["t"].to_numpy(dtype=np.float64)
+    gaze_xyz = df_gaze_clean[["gaze3d_x", "gaze3d_y", "gaze3d_z"]].to_numpy(dtype=np.float32)
     gaze_valid = (
         np.isfinite(gaze_xyz).all(axis=1)
-        & np.isfinite(df_gaze["gaze2d_x"].to_numpy(dtype=np.float32))
+        & np.isfinite(df_gaze_clean["gaze2d_x"].to_numpy(dtype=np.float32))
     )
 
-    imu_t = df_imu["t"].to_numpy(dtype=np.float64)
-    imu_acc = df_imu[["ax", "ay", "az"]].to_numpy(dtype=np.float32)
-    imu_gyro = df_imu[["gx", "gy", "gz"]].to_numpy(dtype=np.float32)
+    # Clean IMU (drop interleaved ~7% all-NaN rows, mergesort monotonic, dedup)
+    df_imu_clean = clean_imu_dataframe(df_imu_raw)
+    imu_t = df_imu_clean["t"].to_numpy(dtype=np.float64)
+    imu_acc = df_imu_clean[["ax", "ay", "az"]].to_numpy(dtype=np.float32)
+    imu_gyro = df_imu_clean[["gx", "gy", "gz"]].to_numpy(dtype=np.float32)
 
     raw_trial = {
-        "eeg_500hz": eeg_6,
+        "eeg_500hz": eeg_sel,
+        "eeg_channels": list(eeg_channels),
         "gaze_t": gaze_t,
         "gaze_xyz": gaze_xyz,
         "gaze_valid": gaze_valid,

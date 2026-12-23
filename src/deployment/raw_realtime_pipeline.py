@@ -140,6 +140,9 @@ class RawDynamicAADPipeline:
         device: str | torch.device = "cpu",
         window_samples_64hz: int = 640,
         fast_lock_min_sec: float | None = None,
+        eeg_ramp_start_sec: float = 2.0,
+        eeg_ramp_full_sec: float | None = None,
+        post_eeg_gi_scale: float = 1.0,
         include_gaze_free_yaw: bool = False,
         n_audio_streams: int = 4,
         enable_switch_reset: bool = False,
@@ -157,6 +160,13 @@ class RawDynamicAADPipeline:
             if fast_lock_min_sec is not None
             else None
         )
+        self.eeg_ramp_start_samples = max(74, int(round(float(eeg_ramp_start_sec) * 64.0)))
+        self.eeg_ramp_full_samples = (
+            self.window_samples
+            if eeg_ramp_full_sec is None
+            else max(self.eeg_ramp_start_samples, int(round(float(eeg_ramp_full_sec) * 64.0)))
+        )
+        self.post_eeg_gi_scale = float(np.clip(post_eeg_gi_scale, 0.0, 1.0))
         self.include_gaze_free_yaw = bool(include_gaze_free_yaw)
         self.n_audio_streams = int(n_audio_streams)
         self.enable_switch_reset = bool(enable_switch_reset)
@@ -355,7 +365,7 @@ class RawDynamicAADPipeline:
             self._last_hop_end_64 = end_64
 
         n_act = k_act if k_act is not None else self.n_audio_streams
-        min_eeg_smp = 128 if self.fast_lock_min_samples is not None else 74
+        min_eeg_smp = self.eeg_ramp_start_samples if self.fast_lock_min_samples is not None else 74
         has_mh = hasattr(self.ref_model, "forward_multihorizon_coupling")
         s_ea: torch.Tensor | None = None
         s_ea_mh: torch.Tensor | None = None
@@ -460,8 +470,11 @@ class RawDynamicAADPipeline:
                 if n_act < self.n_audio_streams:
                     s_ea = torch.nn.functional.pad(s_ea, (0, self.n_audio_streams - n_act), value=0.0)
                 ref_caad_ms = (time.perf_counter() - t0) * 1000.0
-            if self.fast_lock_min_samples is not None and cur_win < self.window_samples:
-                w_ea = float(cur_win - 128) / float(max(1, self.window_samples - 128))
+            if self.fast_lock_min_samples is not None and cur_win < self.eeg_ramp_full_samples:
+                w_ea = float(cur_win - self.eeg_ramp_start_samples) / float(
+                    max(1, self.eeg_ramp_full_samples - self.eeg_ramp_start_samples)
+                )
+                w_ea = float(np.clip(w_ea, 0.0, 1.0))
                 s_ea = s_ea * w_ea
                 if s_ea_mh is not None:
                     s_ea_mh = s_ea_mh * w_ea
@@ -522,7 +535,15 @@ class RawDynamicAADPipeline:
                     if s_ea_mh is not None:
                         s_ea_mh = torch.zeros_like(s_ea_mh)
                     self.runtime.temporal_filter.reset()
-        omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_b else np.zeros(3, dtype=np.float64)
+        gi_scale = (
+            self.post_eeg_gi_scale
+            if (self.post_eeg_gi_scale < 1.0 and cur_win >= self.eeg_ramp_full_samples)
+            else 1.0
+        )
+        g_val_eff = g_val_np * gi_scale if gi_scale < 1.0 else g_val_np
+        iv_eff = iv_np * gi_scale if gi_scale < 1.0 else iv_np
+        has_imu_eff = bool(has_imu_b and gi_scale > 0.0)
+        omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_eff else np.zeros(3, dtype=np.float64)
         if not np.all(np.isfinite(omega_mean)):
             omega_mean = np.zeros(3, dtype=np.float64)
         rt_res = self.runtime.step_hop(
@@ -533,18 +554,18 @@ class RawDynamicAADPipeline:
             ea_logits_mh=(s_ea_mh.cpu() if s_ea_mh is not None else None),
             imu_slow=torch.from_numpy(slow_w).unsqueeze(0),
             imu_fast=torch.from_numpy(fast_w).unsqueeze(0),
-            has_imu=torch.tensor([has_imu_b], dtype=torch.bool),
+            has_imu=torch.tensor([has_imu_eff], dtype=torch.bool),
             gaze_dir_head=torch.from_numpy(g_dir_np),
-            gaze_valid=torch.from_numpy(g_val_np),
+            gaze_valid=torch.from_numpy(g_val_eff),
             imu_gyro_head=torch.from_numpy(ig_rad),
             imu_acc_head=torch.from_numpy(ia_mps2),
-            imu_valid=torch.from_numpy(iv_np),
+            imu_valid=torch.from_numpy(iv_eff),
             include_gaze_free_yaw=self.include_gaze_free_yaw,
             omega_head=omega_mean,
             onset=eff_onset,
             has_doa=bool(has_doa),
-            gaze_fresh_frac=float(np.mean(g_val_np)),
-            imu_valid_frac=float(np.mean(iv_np)),
+            gaze_fresh_frac=float(np.mean(g_val_eff)),
+            imu_valid_frac=float(np.mean(iv_eff)),
             deadline_budget_ms=float(deadline_budget_ms),
             stream_vad=stream_vad,
         )

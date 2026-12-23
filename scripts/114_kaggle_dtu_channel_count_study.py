@@ -127,10 +127,10 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             a0_mut[:, 320:, :] += 50.0
             enc1 = m.encode_uncropped({"eeg": e1})
             enc2 = m.encode_uncropped({"eeg": e_mut})
-            aenc1 = m._encode_audio_bands([a0])[0]
-            aenc2 = m._encode_audio_bands([a0_mut])[0]
+            aenc1 = m.audio_encoder.forward_uncropped(a0[:, :, :1])
+            aenc2 = m.audio_encoder.forward_uncropped(a0_mut[:, :, :1])
             prefix_diff_eeg = float((enc1["eeg"][:, :320] - enc2["eeg"][:, :320]).abs().max().item())
-            prefix_diff_aud = float((aenc1[:, :, :320] - aenc2[:, :, :320]).abs().max().item())
+            prefix_diff_aud = float((aenc1[:, :320] - aenc2[:, :320]).abs().max().item())
             assert prefix_diff_eeg < 1e-5, f"{name} EEG causal prefix leaked: {prefix_diff_eeg}"
             assert prefix_diff_aud < 1e-5, f"{name} Audio causal prefix leaked: {prefix_diff_aud}"
 

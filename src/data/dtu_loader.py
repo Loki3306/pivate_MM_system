@@ -193,6 +193,12 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
         summary["audio_dir_other_files"] = [p.name for p in sorted(audio_dir.rglob("*")) if p.is_file() and p.suffix.lower() not in (".wav", ".flac")][:20] if audio_dir else []
         none_obj = mat.get("None", None)
         summary["mat_none_info"] = f"{type(none_obj).__name__}:{str(none_obj)[:150]}" if none_obj is not None else None
+        fw = mat.get("__function_workspace__", None)
+        if fw is not None:
+            raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
+            strs = [m.decode("ascii", errors="ignore") for m in re.findall(rb"[A-Za-z0-9_.\-]{4,}", raw_bytes)]
+            summary["fw_size"] = len(raw_bytes)
+            summary["fw_strs"] = strs[:40]
         data_obj = mat.get("data", mat.get("preproc", None))
         if data_obj is not None:
             ch_names = _extract_chan_names_from_mat_obj(data_obj)

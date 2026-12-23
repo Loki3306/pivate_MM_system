@@ -200,25 +200,24 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
             from scipy.io.matlab._mio5 import MatFile5Reader
 
             raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
-            # __function_workspace__ starts with 8-byte padding/tag before miMATRIX blocks
-            parsed_objs = []
-            for start_off in (0, 8):
-                try:
-                    hdr = b"MATLAB 5.0 MAT-file, Platform: GLNXA64, Created on: 2020".ljust(124, b" ") + b"\x00\x01IM"
-                    rdr = MatFile5Reader(io.BytesIO(hdr + raw_bytes[start_off:]), struct_as_record=False, squeeze_me=True)
-                    while rdr.mat_stream.tell() < len(hdr) + len(raw_bytes) - start_off - 8:
-                        try:
-                            el, _ = rdr.read_var_header()
-                            arr = rdr.read_var_array(el)
-                            parsed_objs.append((el.name, type(arr).__name__, np.asarray(arr).shape if hasattr(arr, "__len__") else None, str(arr)[:120]))
-                        except Exception:
-                            break
-                    if parsed_objs:
-                        break
-                except Exception:
-                    pass
             summary["fw_size"] = len(raw_bytes)
-            summary["fw_parsed"] = parsed_objs[:12]
+            summary["fw_hex64"] = raw_bytes[:64].hex()
+            parsed_objs = []
+            hdr = b"MATLAB 5.0 MAT-file, Platform: GLNXA64, Created on: 2020".ljust(124, b" ") + b"\x00\x01IM"
+            for off in range(0, len(raw_bytes) - 16, 8):
+                dtype_tag, dbytes = struct.unpack("<II", raw_bytes[off : off + 8])
+                if dtype_tag == 14 and 8 <= dbytes <= len(raw_bytes) - off - 8:
+                    try:
+                        rdr = MatFile5Reader(io.BytesIO(hdr + raw_bytes[off : off + 8 + dbytes]), struct_as_record=False, squeeze_me=True)
+                        el, _ = rdr.read_var_header()
+                        arr = rdr.read_var_array(el)
+                        if isinstance(arr, np.ndarray) and arr.dtype == object:
+                            parsed_objs.append((off, dbytes, arr.shape, [str(x)[:50] for x in arr.flat[:6]]))
+                        else:
+                            parsed_objs.append((off, dbytes, type(arr).__name__, str(arr)[:80]))
+                    except Exception:
+                        pass
+            summary["fw_parsed"] = parsed_objs[:10]
         data_obj = mat.get("data", mat.get("preproc", None))
         if data_obj is not None:
             ch_names = _extract_chan_names_from_mat_obj(data_obj)

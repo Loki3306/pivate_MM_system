@@ -499,8 +499,12 @@ def ensure_baseline_models(
     """Recover existing checkpoints or retrain cleanly on the locked 52/12/16/20 split."""
     h1b_out = out_root / "checkpoints" / "h1b"
     sel_out = out_root / "checkpoints" / "selector"
+    man_out = out_root / "manifests"
+    cfg_out = out_root / "configs"
     h1b_out.mkdir(parents=True, exist_ok=True)
     sel_out.mkdir(parents=True, exist_ok=True)
+    man_out.mkdir(parents=True, exist_ok=True)
+    cfg_out.mkdir(parents=True, exist_ok=True)
 
     manifest = json.loads(Path(found["manifest"]).read_text(encoding="utf-8"))
     folds = manifest["folds"]

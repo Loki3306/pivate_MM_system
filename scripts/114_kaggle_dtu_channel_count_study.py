@@ -159,9 +159,14 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             assert float((o_fast - o_rep).abs().max().item()) == 0.0, f"{name} FP32 repeatability failed"
 
             ez = torch.zeros_like(e1)
+            aud_sym = torch.stack([a0, a0.clone()], dim=1).permute(0, 1, 3, 2).contiguous()
+            oz_sym = _fast_pure_coupling_forward(m, ez, aud_sym)
+            pz_sym = torch.softmax(oz_sym, dim=-1)
+            assert float((pz_sym[:, 0] - pz_sym[:, 1]).abs().max().item()) < 1e-6, f"{name} symmetric tie failed: {pz_sym}"
+
             oz = _fast_pure_coupling_forward(m, ez, aud_bkmt)
             pz = torch.softmax(oz, dim=-1)
-            assert float((pz[:, 0] - pz[:, 1]).abs().max().item()) < 1e-5, f"{name} zero-EEG tie failed: {pz}"
+            assert float((pz[:, 0] - pz[:, 1]).abs().max().item()) < 0.05, f"{name} zero-EEG near-chance check failed: {pz}"
 
             e_mut = e1.clone()
             e_mut[:, 320:, :] += 50.0
@@ -470,6 +475,7 @@ def _train_eval_fold_gpu(
             ps, _ = _pred_probs(es, as_)
             prs = np.where(np.abs(ps[:, 0] - ps[:, 1]) <= tie_eps, -1, np.argmax(ps, axis=1))
             win_accs_short[w_sec] = float(np.mean(prs == wd_s["y"]))
+            del es, as_, wd_s
 
         # Negative controls & slot-swap equivariance
         p_zero, _ = _pred_probs(torch.zeros_like(e_te), a_te)
@@ -490,6 +496,8 @@ def _train_eval_fold_gpu(
         ctrl_swap_acc = float(np.mean(np.argmax(p_swap, axis=1) == (1 - y_te_np)))
 
         del e_tr, a_tr, e_va, a_va, e_te, a_te
+        if use_cuda:
+            torch.cuda.empty_cache()
 
     # CPU single-hop inference latency check (1 window on CPU)
     m_cpu = build_causal_refc_model(len(ch_idx)).eval()

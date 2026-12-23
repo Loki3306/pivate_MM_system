@@ -103,19 +103,20 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
             direction="past", norm_mode="step_layer", adversary=False,
             n_classes=2, use_onset_audio=True, use_multilag=True, use_bilateral=True,
+            audio_n_bands=8,
         ).eval()
         e1 = torch.randn(1, 640, len(chs), dtype=torch.float32)
         a0 = torch.randn(1, 640, 8, dtype=torch.float32)
         a1 = torch.randn(1, 640, 8, dtype=torch.float32)
         with torch.no_grad():
-            o1, _ = m.forward_candidate_coupling(e1, [a0, a1], include_spatial_head=False)
-            o2, _ = m.forward_candidate_coupling(e1.clone(), [a0.clone(), a1.clone()], include_spatial_head=False)
+            o1 = m.forward_candidate_coupling(e1, [a0, a1])
+            o2 = m.forward_candidate_coupling(e1.clone(), [a0.clone(), a1.clone()])
             rep_diff = float((o1 - o2).abs().max().item())
             assert rep_diff == 0.0, f"{name} FP32 repeatability failed: {rep_diff}"
 
             # Zero-EEG tie check
             ez = torch.zeros_like(e1)
-            oz, _ = m.forward_candidate_coupling(ez, [a0, a0.clone()], include_spatial_head=False)
+            oz = m.forward_candidate_coupling(ez, [a0, a0.clone()])
             pz = torch.softmax(oz[0], dim=-1)
             assert abs(float(pz[0] - pz[1])) < 1e-5, f"{name} symmetric tie check failed: {pz}"
 
@@ -124,10 +125,12 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             e_mut[:, 320:, :] += 50.0
             a0_mut = a0.clone()
             a0_mut[:, 320:, :] += 50.0
-            enc1 = m.encode_uncropped({"eeg": e1, "audio_cand": a0})
-            enc2 = m.encode_uncropped({"eeg": e_mut, "audio_cand": a0_mut})
+            enc1 = m.encode_uncropped({"eeg": e1})
+            enc2 = m.encode_uncropped({"eeg": e_mut})
+            aenc1 = m._encode_audio_bands([a0])[0]
+            aenc2 = m._encode_audio_bands([a0_mut])[0]
             prefix_diff_eeg = float((enc1["eeg"][:, :320] - enc2["eeg"][:, :320]).abs().max().item())
-            prefix_diff_aud = float((enc1["audio_cand"][:, :320] - enc2["audio_cand"][:, :320]).abs().max().item())
+            prefix_diff_aud = float((aenc1[:, :, :320] - aenc2[:, :, :320]).abs().max().item())
             assert prefix_diff_eeg < 1e-5, f"{name} EEG causal prefix leaked: {prefix_diff_eeg}"
             assert prefix_diff_aud < 1e-5, f"{name} Audio causal prefix leaked: {prefix_diff_aud}"
 
@@ -270,6 +273,7 @@ def _train_eval_fold(
         use_onset_audio=True,
         use_multilag=True,
         use_bilateral=True,
+        audio_n_bands=8,
     ).to(dev)
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -286,7 +290,7 @@ def _train_eval_fold(
         for eb, ab, yb in tr_loader:
             eb, ab, yb = eb.to(dev), ab.to(dev), yb.to(dev)
             opt.zero_grad(set_to_none=True)
-            logits, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+            logits = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
             loss = F.cross_entropy(logits, yb)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -298,7 +302,7 @@ def _train_eval_fold(
             for s in range(0, len(e_va), batch_size * 2):
                 eb = torch.from_numpy(e_va[s : s + batch_size * 2]).to(dev)
                 ab = torch.from_numpy(a_va[s : s + batch_size * 2]).to(dev)
-                lg, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+                lg = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
                 va_logits.append(lg.cpu())
             va_lg = torch.cat(va_logits, dim=0)
             va_loss = float(F.cross_entropy(va_lg, torch.from_numpy(y_va)).item())
@@ -321,7 +325,7 @@ def _train_eval_fold(
             for s in range(0, len(e_np), batch_size * 2):
                 eb = torch.from_numpy(e_np[s : s + batch_size * 2]).to(dev)
                 ab = torch.from_numpy(a_np[s : s + batch_size * 2]).to(dev)
-                lg, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+                lg = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
                 probs_list.append(torch.softmax(lg, dim=-1).cpu().numpy())
         ms_per_hop = ((time.perf_counter() - t0) * 1000.0) / max(1, len(e_np))
         return np.concatenate(probs_list, axis=0), ms_per_hop

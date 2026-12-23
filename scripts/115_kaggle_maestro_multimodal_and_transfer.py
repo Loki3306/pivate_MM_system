@@ -148,11 +148,11 @@ def run_smoke_gate() -> dict[str, Any]:
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
             direction="past", norm_mode="step_layer", adversary=False,
             n_classes=2, use_onset_audio=True, use_multilag=True, use_bilateral=True,
+            audio_n_bands=8,
         ).eval()
         with torch.no_grad():
-            lg, _ = m.forward_candidate_coupling(
-                torch.randn(1, 640, len(chs)), [torch.randn(1, 640, 8), torch.randn(1, 640, 8)],
-                include_spatial_head=False,
+            lg = m.forward_candidate_coupling(
+                torch.randn(1, 640, len(chs)), [torch.randn(1, 640, 8), torch.randn(1, 640, 8)]
             )
             assert lg.shape == (1, 2)
 
@@ -405,6 +405,7 @@ def _train_fold_maestro(
         use_onset_audio=True,
         use_multilag=True,
         use_bilateral=True,
+        audio_n_bands=8,
     ).to(dev)
 
     if init_dtu_ckpt is not None and init_dtu_ckpt.exists():
@@ -427,7 +428,7 @@ def _train_fold_maestro(
         for eb, ab, yb in tr_loader:
             eb, ab, yb = eb.to(dev), ab.to(dev), yb.to(dev)
             opt.zero_grad(set_to_none=True)
-            lg, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+            lg = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
             loss = F.cross_entropy(lg, yb)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -438,7 +439,7 @@ def _train_fold_maestro(
             for s in range(0, len(d_va["eeg"]), batch_size * 2):
                 eb = torch.from_numpy(d_va["eeg"][s : s + batch_size * 2]).to(dev)
                 ab = torch.from_numpy(d_va["aud"][s : s + batch_size * 2]).to(dev)
-                lg, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+                lg = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
                 va_lg.append(lg.cpu())
             vloss = float(F.cross_entropy(torch.cat(va_lg, dim=0), torch.from_numpy(d_va["y"])).item())
             if vloss < best_loss:
@@ -455,7 +456,7 @@ def _train_fold_maestro(
             for s in range(0, len(d_split["eeg"]), batch_size * 2):
                 eb = torch.from_numpy(d_split["eeg"][s : s + batch_size * 2]).to(dev)
                 ab = torch.from_numpy(d_split["aud"][s : s + batch_size * 2]).to(dev)
-                lg, _ = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]], include_spatial_head=False)
+                lg = model.forward_candidate_coupling(eb, [ab[:, 0], ab[:, 1]])
                 out.append(lg.cpu().numpy())
         return np.concatenate(out, axis=0)
 

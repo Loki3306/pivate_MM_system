@@ -127,7 +127,17 @@ def _ensure_torchaudio_speechbrain_compat() -> None:
                     tok = kwargs.pop("use_auth_token")
                     if tok is not None and "token" not in kwargs:
                         kwargs["token"] = tok
-                return orig_dl(*args, **kwargs)
+                try:
+                    return orig_dl(*args, **kwargs)
+                except Exception as exc:
+                    msg = str(exc)
+                    if type(exc).__name__ == "RemoteEntryNotFoundError" or "404" in msg:
+                        import requests  # type: ignore
+
+                        resp = requests.Response()
+                        resp.status_code = 404
+                        raise requests.exceptions.HTTPError(f"404 Client Error: {msg}", response=resp) from exc
+                    raise
 
             huggingface_hub.hf_hub_download = _compat_hf_hub_download  # type: ignore[assignment]
             try:

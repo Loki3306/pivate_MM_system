@@ -219,18 +219,28 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
 
 
 def build_or_load_dtu_compact_cache(
-    eeg_dir: Path,
-    audio_dir: Path,
+    eeg_dir: Path | None,
+    audio_dir: Path | None,
     cache_dir: Path,
+    search_root: Path = Path("/kaggle/input"),
     max_subjects: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, np.ndarray]]:
-    """Build or load compact causal 64 Hz DTU cache (unique audio bank + 18-subject 16-ch EEG)."""
+    """Build or load compact causal 64 Hz DTU cache (checks both cache_dir and /kaggle/input)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     aud_npz = cache_dir / "dtu_audio_bank_64hz_8band.npz"
     eeg_npz = cache_dir / "dtu_trials_64hz_16ch.npz"
 
-    subj_files = discover_dtu_subject_files(eeg_dir)
-    if max_subjects is not None:
+    if not aud_npz.exists() and search_root.exists():
+        found_a = next(search_root.rglob("dtu_audio_bank_64hz_8band.npz"), None)
+        if found_a is not None:
+            aud_npz = found_a
+    if not eeg_npz.exists() and search_root.exists():
+        found_e = next(search_root.rglob("dtu_trials_64hz_16ch.npz"), None)
+        if found_e is not None:
+            eeg_npz = found_e
+
+    subj_files = discover_dtu_subject_files(eeg_dir) if (eeg_dir is not None and not (aud_npz.exists() and eeg_npz.exists())) else []
+    if max_subjects is not None and subj_files:
         subj_files = subj_files[: int(max_subjects)]
     mapping = load_dtu_audio_mapping()
 
@@ -239,6 +249,8 @@ def build_or_load_dtu_compact_cache(
         z_a = np.load(aud_npz, allow_pickle=False)
         audio_bank = {k: z_a[k] for k in z_a.files}
     else:
+        if eeg_dir is None or audio_dir is None:
+            raise FileNotFoundError("Need raw DTU EEG/Audio directories when cache is missing.")
         t_a = time.perf_counter()
         _log(f"Precomputing causal 64 Hz 8-band Gammatone audio bank across unique WAVs ...")
         audio_bank = precompute_dtu_audio_bank(subj_files, audio_dir, mapping, max_workers=4)
@@ -250,8 +262,8 @@ def build_or_load_dtu_compact_cache(
         z_e = np.load(eeg_npz, allow_pickle=True)
         meta = json.loads(str(z_e["meta_json"]))
         if max_subjects is not None:
-            allowed = {f"S{int(fp.stem[1:]):02d}" for fp in subj_files}
-            meta = [m for m in meta if m["subject_id"] in allowed]
+            subjs_keep = sorted({m["subject_id"] for m in meta})[: int(max_subjects)]
+            meta = [m for m in meta if m["subject_id"] in set(subjs_keep)]
         trials = []
         for m in meta:
             trials.append({
@@ -340,27 +352,39 @@ def _train_eval_fold_gpu(
     test_trial_indices: list[int],
     device: str,
     epochs: int,
+    patience: int,
     batch_size: int,
     lr: float,
     seed: int,
     ckpt_dir: Path,
     tie_eps: float = 1e-4,
 ) -> dict[str, Any]:
+    res_json = ckpt_dir / montage_name / f"fold_{fold_id:02d}_result.json"
+    if res_json.exists():
+        return json.loads(res_json.read_text(encoding="utf-8"))
+
     dev = torch.device(device)
     use_cuda = dev.type == "cuda"
     ch_idx = MONTAGE_INDICES[montage_name]
     fold_seed = int(seed + fold_id * 17 + len(ch_idx))
 
+    if use_cuda:
+        torch.cuda.set_device(dev)
+        torch.backends.cudnn.benchmark = True
     stream = torch.cuda.Stream(device=dev) if use_cuda else None
+    dev_ctx = torch.cuda.device(dev) if use_cuda else nullcontext()
     s_ctx = torch.cuda.stream(stream) if (use_cuda and stream is not None) else nullcontext()
 
-    with s_ctx:
+    with dev_ctx, s_ctx:
         torch.manual_seed(fold_seed)
         gen = torch.Generator(device=dev)
         gen.manual_seed(fold_seed)
 
         model = build_causal_refc_model(len(ch_idx)).to(dev)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        try:
+            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=use_cuda)
+        except Exception:
+            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
         scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
 
         e_tr = torch.from_numpy(win_data_10s["eeg_16"][tr_widx][:, :, ch_idx]).to(dev)
@@ -380,6 +404,7 @@ def _train_eval_fold_gpu(
         best_va_loss = float("inf")
         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         n_tr = e_tr.shape[0]
+        stale_epochs = 0
 
         for _ in range(int(epochs)):
             model.train()
@@ -409,13 +434,18 @@ def _train_eval_fold_gpu(
             model.eval()
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
                 va_lgs = [
-                    _fast_pure_coupling_forward(model, e_va[s : s + 256], a_va[s : s + 256]).float()
-                    for s in range(0, len(e_va), 256)
+                    _fast_pure_coupling_forward(model, e_va[s : s + 512], a_va[s : s + 512]).float()
+                    for s in range(0, len(e_va), 512)
                 ]
                 vloss = float(F.cross_entropy(torch.cat(va_lgs, dim=0), y_va).item())
-                if vloss < best_va_loss:
+                if vloss < best_va_loss - 1e-4:
                     best_va_loss = vloss
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    stale_epochs = 0
+                else:
+                    stale_epochs += 1
+                    if patience > 0 and stale_epochs >= int(patience):
+                        break
 
         model.load_state_dict(best_state)
         model.eval()
@@ -432,9 +462,9 @@ def _train_eval_fold_gpu(
                 torch.cuda.synchronize(dev)
             t_p0 = time.perf_counter()
             outs = []
-            with torch.no_grad():
-                for s in range(0, len(eb_all), 256):
-                    lg = _fast_pure_coupling_forward(model, eb_all[s : s + 256], ab_all[s : s + 256]).float()
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                for s in range(0, len(eb_all), 512):
+                    lg = _fast_pure_coupling_forward(model, eb_all[s : s + 512], ab_all[s : s + 512]).float()
                     outs.append(torch.softmax(lg, dim=-1).cpu().numpy())
             if use_cuda:
                 torch.cuda.synchronize(dev)
@@ -511,7 +541,7 @@ def _train_eval_fold_gpu(
             _ = _fast_pure_coupling_forward(m_cpu, e_1, a_1)
         ms_hop_cpu = ((time.perf_counter() - t_c0) * 1000.0) / 10.0
 
-    return {
+    res_dict = {
         "montage": montage_name,
         "n_ch": len(ch_idx),
         "n_params": int(sum(p.numel() for p in m_cpu.parameters())),
@@ -531,17 +561,21 @@ def _train_eval_fold_gpu(
         "ctrl_audio_mismatch": ctrl_mis_acc,
         "ctrl_slot_swap_equiv": ctrl_swap_acc,
     }
+    res_json.parent.mkdir(parents=True, exist_ok=True)
+    res_json.write_text(json.dumps(res_dict, indent=2), encoding="utf-8")
+    return res_dict
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--search-root", type=Path, default=Path("/kaggle/input"))
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/artifacts/dtu_channel_study"))
-    ap.add_argument("--n-folds", type=int, default=6)
-    ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--batch-size", type=int, default=128)
-    ap.add_argument("--hop-samples-train", type=int, default=64, help="1.0s hop for fast decorrelated training; 0.5s hop used at test")
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--n-folds", type=int, default=3, help="3-fold Grouped LOSO across all 18 subjects (6 subjects/fold)")
+    ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--patience", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=384)
+    ap.add_argument("--hop-samples-train", type=int, default=128, help="2.0s stride for fast training; 0.5s hop used at test")
+    ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-subjects", type=int, default=None)
     ap.add_argument("--smoke-only", action="store_true")
@@ -552,12 +586,10 @@ def main() -> int:
         return 0
 
     paths = discover_dtu_paths(args.search_root)
-    if paths["eeg_dir"] is None or paths["audio_dir"] is None:
-        raise FileNotFoundError(f"Could not find DTU_EEG_Raw and EEG_Audio under {args.search_root}: {paths}")
-
     trials, audio_bank = build_or_load_dtu_compact_cache(
         paths["eeg_dir"], paths["audio_dir"],
         args.out_dir / "cache",
+        search_root=args.search_root,
         max_subjects=args.max_subjects,
     )
 
@@ -578,9 +610,13 @@ def main() -> int:
     jobs = []
     for f_idx in range(n_folds):
         te_s = set(subj_groups[f_idx])
-        va_s = set(subj_groups[(f_idx + 1) % n_folds])
-        tr_s = set(subjects) - te_s - va_s
-        assert not (tr_s & te_s) and not (va_s & te_s), "Subject leakage!"
+        rem_sorted = sorted(set(subjects) - te_s)
+        n_va = max(2, len(rem_sorted) // 5)
+        va_s = set(rem_sorted[(f_idx * n_va) % len(rem_sorted) : (f_idx * n_va) % len(rem_sorted) + n_va])
+        if len(va_s) < n_va:
+            va_s |= set(rem_sorted[: n_va - len(va_s)])
+        tr_s = set(rem_sorted) - va_s
+        assert not (tr_s & te_s) and not (va_s & te_s) and not (tr_s & va_s), "Subject leakage!"
 
         tr_w = all_widx[np.isin(win_sids, list(tr_s))][::train_stride]
         va_w = all_widx[np.isin(win_sids, list(va_s))][::train_stride]
@@ -608,6 +644,7 @@ def main() -> int:
                 test_trial_indices=te_tids,
                 device=dev,
                 epochs=args.epochs,
+                patience=args.patience,
                 batch_size=args.batch_size,
                 lr=args.lr,
                 seed=args.seed,
@@ -674,7 +711,7 @@ def main() -> int:
         w.writeheader()
         w.writerows(summary_rows)
 
-    _log("=== DTU CHANNEL-COUNT BENCHMARK SUMMARY (18 Subjects, 6-Fold Grouped LOSO, Strictly Causal) ===")
+    _log(f"=== DTU CHANNEL-COUNT BENCHMARK SUMMARY ({len(subjects)} Subjects, {n_folds}-Fold Grouped LOSO, Strictly Causal) ===")
     for row in summary_rows:
         _log(
             f"  {row['montage']:6s} ({row['n_ch']:2d}ch, {row['n_params']:5d}p, {row['ms_per_hop_cpu']:.2f}ms CPU) | "

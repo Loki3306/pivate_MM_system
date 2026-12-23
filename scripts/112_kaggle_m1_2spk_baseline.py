@@ -441,17 +441,18 @@ def _prepare_gaze_imu_features(
     c_dirs_b = np.broadcast_to(cand_dirs[None, :, :], (n_win, 4, 3)).copy()
     doa_c = np.ones((n_win, 4), dtype=np.float32)
 
+    rel_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     rel_feats = compute_candidate_relative_features(
-        torch.from_numpy(g_unit),
-        torch.from_numpy(g_val.astype(np.float32)),
-        torch.from_numpy(c_dirs_b),
-        torch.from_numpy(doa_c),
-        imu_gyro_head=torch.from_numpy(imu_gyro_rad),
-        imu_acc_head=torch.from_numpy(imu_acc_mps2),
-        imu_valid=torch.from_numpy(imu_valid),
+        torch.from_numpy(g_unit).to(rel_dev),
+        torch.from_numpy(g_val.astype(np.float32)).to(rel_dev),
+        torch.from_numpy(c_dirs_b).to(rel_dev),
+        torch.from_numpy(doa_c).to(rel_dev),
+        imu_gyro_head=torch.from_numpy(imu_gyro_rad).to(rel_dev),
+        imu_acc_head=torch.from_numpy(imu_acc_mps2).to(rel_dev),
+        imu_valid=torch.from_numpy(imu_valid).to(rel_dev),
         fs=TARGET_FS,
         include_gaze_free_yaw=True,
-    ).numpy().astype(np.float32)
+    ).cpu().numpy().astype(np.float32)
 
     g_idx = {n: i for i, n in enumerate(CAUSAL_GAZE_CHANNELS)}
     lp = seq_causal[:, :, g_idx["L_pupil"]]
@@ -462,23 +463,23 @@ def _prepare_gaze_imu_features(
     p_mean = np.where(lpv & rpv, 0.5 * (lp + rp), np.where(lpv, lp, np.where(rpv, rp, 0.0))).astype(np.float32)
 
     chunks = []
-    for s0 in range(0, n_win, 1000):
-        s1 = min(n_win, s0 + 1000)
+    for s0 in range(0, n_win, 2000):
+        s1 = min(n_win, s0 + 2000)
         chunks.append(
             compute_candidate_relative_sequence(
-                torch.from_numpy(g_unit[s0:s1]),
-                torch.from_numpy(g_val[s0:s1].astype(np.float32)),
-                torch.from_numpy(c_dirs_b[s0:s1]),
-                torch.from_numpy(doa_c[s0:s1]),
-                imu_gyro_head=torch.from_numpy(imu_gyro_rad[s0:s1]),
-                imu_acc_head=torch.from_numpy(imu_acc_mps2[s0:s1]),
-                imu_valid=torch.from_numpy(imu_valid[s0:s1]),
-                pupil_mean=torch.from_numpy(p_mean[s0:s1]),
-                pupil_valid=torch.from_numpy(p_valid[s0:s1]),
+                torch.from_numpy(g_unit[s0:s1]).to(rel_dev),
+                torch.from_numpy(g_val[s0:s1].astype(np.float32)).to(rel_dev),
+                torch.from_numpy(c_dirs_b[s0:s1]).to(rel_dev),
+                torch.from_numpy(doa_c[s0:s1]).to(rel_dev),
+                imu_gyro_head=torch.from_numpy(imu_gyro_rad[s0:s1]).to(rel_dev),
+                imu_acc_head=torch.from_numpy(imu_acc_mps2[s0:s1]).to(rel_dev),
+                imu_valid=torch.from_numpy(imu_valid[s0:s1]).to(rel_dev),
+                pupil_mean=torch.from_numpy(p_mean[s0:s1]).to(rel_dev),
+                pupil_valid=torch.from_numpy(p_valid[s0:s1]).to(rel_dev),
                 include_gaze_speed=True,
                 fs=TARGET_FS,
                 stride=4,
-            ).numpy()
+            ).cpu().numpy()
         )
     rel_seq = np.concatenate(chunks, axis=0).astype(np.float32)
     _log(f"Prepared selector features: rel_feats={rel_feats.shape}, rel_seq={rel_seq.shape}, imu=({s_ch_in},{f_ch_in})")
@@ -541,29 +542,39 @@ def ensure_baseline_models(
 
     if h1b_recovered:
         src_d = Path(found["selected_h1b_dir"])
-        _log(f"Recovering & verifying 5-fold H1b checkpoints from {src_d} ...")
-        dev0 = torch.device(devices[0])
-        for fobj in folds:
-            fi = int(fobj["fold"])
+        _log(f"Recovering & verifying 5-fold H1b checkpoints across {devices} from {src_d} ...")
+        slots_rec = [
+            (d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None)
+            for d in devices
+        ]
+
+        def _verify_h1b_job(fi: int, dev_str: str, st_obj: Any) -> None:
+            fobj = folds[fi]
             src_p = src_d / f"fold_{fi:02d}.pt"
             dst_p = h1b_out / f"fold_{fi:02d}.pt"
             shutil.copy2(src_p, dst_p)
-            m = _load_h1b_fold_model(dst_p, dev0)
-            if not sel_recovered:
-                lg_all, zmax = _extract_pure_couple_logits_fast(m, eeg_np, aud_bkmt, dev0)
-                per_fold_logits[fi] = lg_all
-            else:
+            dev = torch.device(dev_str)
+            ctx = torch.cuda.stream(st_obj) if (dev.type == "cuda" and st_obj is not None) else nullcontext()
+            with ctx:
+                m = _load_h1b_fold_model(dst_p, dev)
                 te = np.asarray(fobj["outer_test_gidx"], dtype=np.int64)
-                lg_te, zmax = _extract_pure_couple_logits_fast(m, eeg_np[te], aud_bkmt[te], dev0)
-                per_fold_logits[fi][te] = lg_te
-            zero_max_all = max(zero_max_all, zmax)
-            te = np.asarray(fobj["outer_test_gidx"], dtype=np.int64)
+                if not sel_recovered:
+                    lg_all, zmax = _extract_pure_couple_logits_fast(m, eeg_np, aud_bkmt, dev, batch_size=512)
+                    per_fold_logits[fi] = lg_all
+                else:
+                    lg_te, zmax = _extract_pure_couple_logits_fast(m, eeg_np[te], aud_bkmt[te], dev, batch_size=512)
+                    per_fold_logits[fi][te] = lg_te
+                if dev.type == "cuda" and st_obj is not None:
+                    st_obj.synchronize()
             oof_h1b_logits[te] = per_fold_logits[fi][te]
             acc_te = float(np.mean(oof_h1b_logits[te].argmax(axis=1) == y_all[te]))
             provenance["h1b_fold_metrics"][str(fi)] = {"outer_test_4way_10s": round(acc_te, 4), "zero_eeg_max": zmax}
-            _log(f"  H1b fold {fi:02d} verified: outer_test 4-way 10s={acc_te:.4f} | zero_eeg_max={zmax:.2e}")
+            _log(f"  H1b fold {fi:02d} ({dev_str}) verified: outer_test 4-way 10s={acc_te:.4f} | zero_eeg_max={zmax:.2e}")
+
+        s80._run_jobs_lockfree(len(folds), slots_rec, _verify_h1b_job)
+        zero_max_all = max(v["zero_eeg_max"] for v in provenance["h1b_fold_metrics"].values())
     else:
-        _log(f"Training 5-fold pure-coupling RefCAADModel (H1b) across {devices} (epochs={h1b_epochs}, patience={h1b_patience}) ...")
+        _log(f"Training 5-fold pure-coupling RefCAADModel (H1b) across {devices} (2 streams/GPU, epochs={h1b_epochs}, patience={h1b_patience}) ...")
         prev_th = torch.get_num_threads()
         torch.set_num_threads(1)
         try:
@@ -577,9 +588,11 @@ def ensure_baseline_models(
                     torch.from_numpy(aud_bkmt).to(dev, dtype=torch.float16 if use_cuda else torch.float32),
                     torch.from_numpy(y_all).to(dev, dtype=torch.long),
                 )
+            streams_per_gpu = 2 if devices[0].startswith("cuda") else 1
             slots = [
                 (d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None)
                 for d in devices
+                for _ in range(streams_per_gpu)
             ]
 
             def _train_h1b_job(fi: int, dev_str: str, st_obj: Any) -> None:
@@ -599,7 +612,7 @@ def ensure_baseline_models(
                     cuda_stream=st_obj,
                     epochs=int(h1b_epochs),
                     patience=int(h1b_patience),
-                    batch_size=128,
+                    batch_size=256,
                     lr=1e-3,
                     weight_decay=1e-4,
                     seed=int(seed) + fi * 17,
@@ -608,7 +621,7 @@ def ensure_baseline_models(
                 torch.save(cpu_state, ckpt_p)
                 dev = torch.device(dev_str)
                 m = _load_h1b_fold_model(ckpt_p, dev)
-                lg_all, zmax = _extract_pure_couple_logits_fast(m, eeg_np, aud_bkmt, dev)
+                lg_all, zmax = _extract_pure_couple_logits_fast(m, eeg_np, aud_bkmt, dev, batch_size=512)
                 per_fold_logits[fi] = lg_all
                 oof_h1b_logits[te] = lg_all[te]
                 acc_te = float(np.mean(lg_all[te].argmax(axis=1) == y_all[te]))
@@ -617,7 +630,7 @@ def ensure_baseline_models(
                     "zero_eeg_max": zmax,
                     "train_sec": round(time.perf_counter() - t_f0, 1),
                 }
-                _log(f"  H1b fold {fi:02d} trained ({time.perf_counter()-t_f0:.1f}s): te_4way_10s={acc_te:.4f} | zero_eeg_max={zmax:.2e}")
+                _log(f"  H1b fold {fi:02d} ({dev_str}) trained ({time.perf_counter()-t_f0:.1f}s): te_4way_10s={acc_te:.4f} | zero_eeg_max={zmax:.2e}")
 
             s80._run_jobs_lockfree(len(folds), slots, _train_h1b_job)
             zero_max_all = max(v["zero_eeg_max"] for v in provenance["h1b_fold_metrics"].values())
@@ -759,7 +772,11 @@ def run_realtime_eval(
 ) -> dict[str, Any]:
     eval_dir = out_root / "evaluation"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+    n_cpu = max(2, os.cpu_count() or 4)
+    sep_cfg = CausalNeuralSeparatorConfig(
+        n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
+    )
 
     if synthetic_smoke:
         torch.manual_seed(7)
@@ -767,7 +784,7 @@ def run_realtime_eval(
         sel_m = DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8).eval()
         base_td = s67._make_synthetic_raw_trial(duration_sec=13.0, target_idx=0, seed=7)
         picked = [({"subject_str": "SYNTH", "trial_str": "SMOKE0", "fold": 0, "target_idx": 0}, ref_m, sel_m, base_td)]
-        sep_fn: Any = lambda x: np.stack([0.65 * x, 0.35 * x], axis=0)
+        sep_fns_by_dev: dict[str, Any] = {devices[0]: (lambda x: np.stack([0.65 * x, 0.35 * x], axis=0))}
         data_label_prefix = "SYNTHETIC_SMOKE_2SPK"
     else:
         from huggingface_hub import snapshot_download
@@ -796,44 +813,152 @@ def run_realtime_eval(
                 revision=PINNED_MAESTRO_REV,
                 allow_patterns=patterns,
                 local_dir=str(hf_root),
-                max_workers=16,
+                max_workers=min(32, n_cpu * 4),
                 token=tok,
             )
         )
         fold_models: dict[int, tuple[Any, Any]] = {}
-        picked = []
         for tr in cand_trials:
-            if len(picked) >= int(n_trials):
-                break
             fi = int(tr["fold"])
             if fi not in fold_models:
                 fold_models[fi] = s68._load_fold_models(fold=fi, h1b_ckpt_dir=h1b_dir, selector_ckpt_dir=selector_dir)
-            ref_m, sel_m = fold_models[fi]
+
+        # Stage 4A: Load & align raw MAESTRO Parquet/FLAC trials concurrently across all CPU cores
+        def _load_one_cand(tr: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
             try:
-                base_td = s68._extract_raw_trial_from_hf(
+                td = s68._extract_raw_trial_from_hf(
                     hf_root=hf_actual,
                     subj_str=tr["subject_str"],
                     trial_str=tr["trial_str"],
                     target_idx=int(tr["target_idx"]),
                     duration_sec=30.0,
                 )
+                return tr, td
             except FileNotFoundError:
-                _log(f"  [skip] missing modality parquet for {tr['subject_str']}/{tr['trial_str']}")
+                return None
+
+        with ThreadPoolExecutor(max_workers=n_cpu) as io_pool:
+            loaded_cands = list(io_pool.map(_load_one_cand, cand_trials))
+
+        picked = []
+        for item in loaded_cands:
+            if item is None:
                 continue
+            tr, base_td = item
+            ref_m, sel_m = fold_models[int(tr["fold"])]
             picked.append((tr, ref_m, sel_m, base_td))
+            if len(picked) >= int(n_trials):
+                break
 
         if not picked:
             raise RuntimeError("Zero valid outer_test_20 trials loaded from MAESTRO HF download!")
 
-        _log(f"Loading SpeechBrain separator '{DEFAULT_SEPFORMER_ID}' on {device} ...")
-        sep_fn = make_speechbrain_sepformer_fn(
-            model_id=DEFAULT_SEPFORMER_ID,
-            savedir=str(sep_cache_dir),
-            device=device,
-        )
+        _log(f"Loading SpeechBrain '{DEFAULT_SEPFORMER_ID}' onto {devices} in parallel ...")
+        # Download once to sep_cache_dir before parallel GPU instantiation
+        _ = make_speechbrain_sepformer_fn(model_id=DEFAULT_SEPFORMER_ID, savedir=str(sep_cache_dir), device=devices[0])
+        sep_fns_by_dev = {
+            d: make_speechbrain_sepformer_fn(model_id=DEFAULT_SEPFORMER_ID, savedir=str(sep_cache_dir), device=d)
+            for d in devices
+        }
         data_label_prefix = "M1_MAESTRO_2SPK_SEPFORMER"
 
     azs = [-45.0, 45.0]
+    n_picked = len(picked)
+    recorded_steps: list[tuple[np.ndarray, ...]] = [tuple()] * n_picked
+    sep_steps_by_trial: list[list[float]] = [[] for _ in range(n_picked)]
+    res_gaze: list[dict[str, Any]] = [{} for _ in range(n_picked)]
+    res_nogaze: list[dict[str, Any]] = [{} for _ in range(n_picked)]
+    hops_gaze: list[list[dict[str, Any]]] = [[] for _ in range(n_picked)]
+    hops_nogaze: list[list[dict[str, Any]]] = [[] for _ in range(n_picked)]
+    wall_gaze: list[float] = [0.0] * n_picked
+    wall_nogaze: list[float] = [0.0] * n_picked
+
+    prev_th = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # Stage 4B: Run SepFormer ONCE per trial across ALL GPUs in parallel (`eeg_gaze_imu`), recording steps
+        _log(f"Stage 4B: Running SepFormer + eeg_gaze_imu across {devices} ({n_picked} trials) ...")
+        sep_slots = [(d, None) for d in devices]
+
+        def _run_sep_trial(ti: int, dev_str: str, _st: Any) -> None:
+            tr, ref_m, sel_m, base_td = picked[ti]
+            tid = f"{tr['subject_str']}_{tr['trial_str']}"
+            td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+            rec = s80._RecordSepFn(sep_fns_by_dev[dev_str])
+            sep = CausalOverlapNeuralSeparator(rec, sep_cfg)
+            ev_list: list[dict[str, Any]] = []
+            save_wav_now = bool(save_demo_wav and ti == 0)
+            t_w0 = time.perf_counter()
+            res = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref_m,
+                selector=sel_m,
+                separator=sep,
+                trial_data=td,
+                out_dir=eval_dir / "trials" / f"{tid}_eeg_gaze_imu",
+                n_sources=2,
+                azimuths_deg=azs,
+                hop_sec=0.5,
+                frame_ms=20.0,
+                device=dev_str,
+                save_wav=save_wav_now,
+                data_label=f"{data_label_prefix}_EEG_GAZE_IMU",
+                on_hop_callback=ev_list.append,
+            )
+            wall_gaze[ti] = time.perf_counter() - t_w0
+            recorded_steps[ti] = tuple(rec.steps)
+            sep_steps_by_trial[ti] = [float(x) for x in sep.step_ms_log]
+            res_gaze[ti] = res
+            hops_gaze[ti] = ev_list
+            _log(
+                f"  [4B {ti+1}/{n_picked}] {tid} ({dev_str}) | acc={res['hop_acc_vs_target']:.3f} | "
+                f"post={res['si_sdr_gain_post_boost_db']:+.2f}dB | sep_p99={res['separator_step_ms_p99']:.1f}ms"
+            )
+
+        s80._run_jobs_lockfree(n_picked, sep_slots, _run_sep_trial)
+
+        # Stage 4C: Replay `eeg_imu_only` concurrently across ALL CPU cores + GPU streams (zero duplicate SepFormer!)
+        _log(f"Stage 4C: Replaying eeg_imu_only concurrently on cached separated streams ({n_picked} trials) ...")
+        n_rep = min(n_picked, max(len(devices) * 2, n_cpu))
+        rep_slots = [
+            (devices[w % len(devices)], torch.cuda.Stream(device=torch.device(devices[w % len(devices)])) if devices[w % len(devices)].startswith("cuda") else None)
+            for w in range(n_rep)
+        ]
+
+        def _run_nogaze_trial(ti: int, dev_str: str, st_obj: Any) -> None:
+            tr, ref_m, sel_m, base_td = picked[ti]
+            tid = f"{tr['subject_str']}_{tr['trial_str']}"
+            td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=True)
+            sep = CausalOverlapNeuralSeparator(s80._ReplaySepFn(recorded_steps[ti]), sep_cfg)
+            ev_list: list[dict[str, Any]] = []
+            use_cuda = dev_str.startswith("cuda")
+            ctx = torch.cuda.stream(st_obj) if (use_cuda and st_obj is not None) else nullcontext()
+            t_w0 = time.perf_counter()
+            with ctx:
+                res = s71.run_realtime_neural_aad_e2e(
+                    ref_model=ref_m,
+                    selector=sel_m,
+                    separator=sep,
+                    trial_data=td,
+                    out_dir=eval_dir / "trials" / f"{tid}_eeg_imu_only",
+                    n_sources=2,
+                    azimuths_deg=azs,
+                    hop_sec=0.5,
+                    frame_ms=20.0,
+                    device=dev_str,
+                    save_wav=False,
+                    data_label=f"{data_label_prefix}_EEG_IMU_ONLY",
+                    on_hop_callback=ev_list.append,
+                )
+            if use_cuda and st_obj is not None:
+                st_obj.synchronize()
+            wall_nogaze[ti] = time.perf_counter() - t_w0
+            res_nogaze[ti] = res
+            hops_nogaze[ti] = ev_list
+
+        s80._run_jobs_lockfree(n_picked, rep_slots, _run_nogaze_trial)
+    finally:
+        torch.set_num_threads(prev_th)
+
     rows: list[dict[str, Any]] = []
     hop_preds_path = eval_dir / "hop_predictions.jsonl"
     if hop_preds_path.exists():
@@ -848,43 +973,14 @@ def run_realtime_eval(
     lat_aud_dsp_all: dict[str, list[float]] = {"eeg_gaze_imu": [], "eeg_imu_only": []}
     lat_gi_dsp_all: dict[str, list[float]] = {"eeg_gaze_imu": [], "eeg_imu_only": []}
 
-    for ti, (tr, ref_m, sel_m, base_td) in enumerate(picked):
+    for ti, (tr, _ref_m, _sel_m, base_td) in enumerate(picked):
         tid = f"{tr['subject_str']}_{tr['trial_str']}"
-        for gaze_mode, drop_gaze in (("eeg_gaze_imu", False), ("eeg_imu_only", True)):
-            td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=drop_gaze)
-            sep = CausalOverlapNeuralSeparator(
-                sep_fn,
-                CausalNeuralSeparatorConfig(
-                    n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
-                ),
-            )
-            hop_events: list[dict[str, Any]] = []
-
-            def _cb(ev: dict[str, Any]) -> None:
-                hop_events.append(ev)
-
-            save_wav_now = bool(save_demo_wav and ti == 0 and gaze_mode == "eeg_gaze_imu")
-            tr_out = eval_dir / "trials" / f"{tid}_{gaze_mode}"
-            t_wall0 = time.perf_counter()
-            res = s71.run_realtime_neural_aad_e2e(
-                ref_model=ref_m,
-                selector=sel_m,
-                separator=sep,
-                trial_data=td,
-                out_dir=tr_out,
-                n_sources=2,
-                azimuths_deg=azs,
-                hop_sec=0.5,
-                frame_ms=20.0,
-                device=device,
-                save_wav=save_wav_now,
-                data_label=f"{data_label_prefix}_{gaze_mode.upper()}",
-                on_hop_callback=_cb,
-            )
-            wall_s = time.perf_counter() - t_wall0
-
-            # Separate latency collection
-            sep_steps = [float(x) for x in sep.step_ms_log]
+        for gaze_mode, res, hop_events, wall_s in (
+            ("eeg_gaze_imu", res_gaze[ti], hops_gaze[ti], wall_gaze[ti]),
+            ("eeg_imu_only", res_nogaze[ti], hops_nogaze[ti], wall_nogaze[ti]),
+        ):
+            tgt_idx = int(s78.prepare_2spk_lr_trial(base_td, drop_gaze=(gaze_mode == "eeg_imu_only"))["target_idx"])
+            sep_steps = sep_steps_by_trial[ti]
             warm_hops = [h for h in hop_events if h.get("warmed_up")]
             aad_ms = [float(h.get("aad_hop_ms", float("nan"))) for h in warm_hops]
             cb_ms = [float(h.get("cb_ms", float("nan"))) for h in warm_hops]
@@ -911,7 +1007,7 @@ def run_realtime_eval(
                                 "trial": tid,
                                 "fold": int(tr["fold"]),
                                 "mode": gaze_mode,
-                                "target_idx": int(td["target_idx"]),
+                                "target_idx": tgt_idx,
                                 "true_sep_idx": int(res["true_sep_idx"]),
                                 "t_sec": round(float(h["t_sec"]), 3),
                                 "probs": [round(float(x), 5) for x in h["probs"]],
@@ -927,11 +1023,14 @@ def run_realtime_eval(
                         + "\n"
                     )
 
+            save_wav_now = bool(save_demo_wav and ti == 0 and gaze_mode == "eeg_gaze_imu")
+            sep_p50_real = _pcts(sep_steps)["p50"]
+            sep_p99_real = _pcts(sep_steps)["p99"]
             row = {
                 "trial": tid,
                 "fold": int(tr["fold"]),
                 "mode": gaze_mode,
-                "target_idx": int(td["target_idx"]),
+                "target_idx": tgt_idx,
                 "true_sep_idx": int(res["true_sep_idx"]),
                 "n_active_hops": int(res["n_active_hops"]),
                 "hop_acc_vs_target": round(float(res["hop_acc_vs_target"]), 4),
@@ -942,20 +1041,15 @@ def run_realtime_eval(
                 "first_boost_t_ms": res["first_boost_t_ms"],
                 "max_target_gain_db": round(float(res["max_target_gain_db"]), 2),
                 "sep_algo_delay_ms": round(float(res["separator_algorithmic_latency_ms"]), 2),
-                "sep_step_p50_ms": round(float(res["separator_step_ms_p50"]), 2),
-                "sep_step_p99_ms": round(float(res["separator_step_ms_p99"]), 2),
-                "sep_realtime_ok": bool(res["separator_realtime_ok"]),
+                "sep_step_p50_ms": sep_p50_real,
+                "sep_step_p99_ms": sep_p99_real,
+                "sep_realtime_ok": bool(sep_p99_real < 250.0),
                 "aad_hop_p50_ms": _pcts(aad_ms)["p50"],
                 "aad_hop_p99_ms": _pcts(aad_ms)["p99"],
                 "wall_sec": round(wall_s, 2),
                 "saved_wav": save_wav_now,
             }
             rows.append(row)
-            _log(
-                f"  [{ti+1}/{len(picked)}] {tid} | {gaze_mode:12s} | acc={row['hop_acc_vs_target']:.3f} | "
-                f"seg={row['seg_1s_gain_db']:+.2f}dB post={row['post_boost_gain_db']:+.2f}dB | "
-                f"sep_p99={row['sep_step_p99_ms']:.1f}ms aad_p50={row['aad_hop_p50_ms']:.1f}ms"
-            )
 
     # Write per-trial CSV
     csv_p = eval_dir / "per_trial_metrics.csv"
@@ -1000,7 +1094,7 @@ def run_realtime_eval(
         "synthetic_smoke": bool(synthetic_smoke),
         "n_trials": len(picked),
         "seed": int(seed),
-        "device": device,
+        "devices": devices,
         "summary_by_mode": summary_by_mode,
         "rows": rows,
     }
@@ -1107,7 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-demo-wav", action="store_true", default=True)
     ap.add_argument("--skip-tar", action="store_true")
-    ap.add_argument("--synthetic-smoke", action="store_true")
+    ap.add_argument("--skip-smoke", action="store_true", help="Skip the built-in 2s pre-flight smoke gate.")
+    ap.add_argument("--synthetic-smoke", action="store_true", help="Run only the synthetic smoke test and exit.")
     args = ap.parse_args(argv)
 
     t0 = time.perf_counter()
@@ -1120,24 +1215,32 @@ def main(argv: list[str] | None = None) -> int:
     env_info = _capture_env_info(args.out_dir)
     _log(f"GPUs={env_info['gpu_names']} | CPUs={env_info['cpu_count']} | git={env_info['git']['commit']}")
 
-    if args.synthetic_smoke:
-        prov = {"claim_type": "SYNTHETIC_SMOKE_ONLY", "h1b_source": "random", "selector_source": "random", "h1b_oof_4way_10s": None}
-        rep = run_realtime_eval(
-            h1b_dir=args.out_dir,
-            selector_dir=args.out_dir,
-            oof_npz=args.out_dir,
-            manifest_path=args.out_dir,
+    if args.synthetic_smoke or not args.skip_smoke:
+        _log("Running fast pre-flight smoke gate (synthetic 2-speaker E2E) ...")
+        smoke_dir = args.out_dir / "_smoke_gate"
+        t_sm = time.perf_counter()
+        smoke_rep = run_realtime_eval(
+            h1b_dir=smoke_dir,
+            selector_dir=smoke_dir,
+            oof_npz=smoke_dir,
+            manifest_path=smoke_dir,
             hf_root=args.hf_root,
             sep_cache_dir=args.sep_dir,
-            out_root=args.out_dir,
+            out_root=smoke_dir,
             n_trials=1,
             seed=args.seed,
             save_demo_wav=False,
             synthetic_smoke=True,
         )
-        md_p = _write_benchmark_report_and_hashes(out_root=args.out_dir, provenance=prov, eval_report=rep, env_info=env_info)
-        _log(f"Synthetic smoke OK ({time.perf_counter()-t0:.1f}s) -> {md_p}")
-        return 0
+        sm_hops = smoke_rep["rows"][0]["n_active_hops"]
+        assert sm_hops > 0, f"Smoke gate produced 0 active hops: {smoke_rep}"
+        _log(f"Smoke gate PASSED in {time.perf_counter()-t_sm:.2f}s (hops={sm_hops})")
+        if args.synthetic_smoke:
+            prov = {"claim_type": "SYNTHETIC_SMOKE_ONLY", "h1b_source": "random", "selector_source": "random", "h1b_oof_4way_10s": None}
+            md_p = _write_benchmark_report_and_hashes(out_root=args.out_dir, provenance=prov, eval_report=smoke_rep, env_info=env_info)
+            _log(f"Synthetic smoke OK ({time.perf_counter()-t0:.1f}s) -> {md_p}")
+            return 0
+        shutil.rmtree(smoke_dir, ignore_errors=True)
 
     found = discover_kaggle_inputs(
         args.input_root,

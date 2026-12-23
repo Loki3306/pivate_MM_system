@@ -265,10 +265,106 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
     return summary
 
 
+def _decode_mimatrix_tree(buf: bytes, pos: int) -> tuple[Any, int]:
+    """Pure-Python MAT-v5 miMATRIX parser (handles anonymous MCOS workspace cells/structs/numerics)."""
+    import struct
+
+    def _read_tag(p: int) -> tuple[int, int, int, bool]:
+        t_raw, l_raw = struct.unpack_from("<II", buf, p)
+        if (t_raw >> 16) != 0:
+            # Small data element format: upper 2 bytes = nbytes, lower 2 bytes = dtype
+            dtype = t_raw & 0xFFFF
+            nbytes = (t_raw >> 16) & 0xFFFF
+            return dtype, nbytes, p + 4, True
+        return t_raw, l_raw, p + 8, False
+
+    def _align8(end_p: int, is_small: bool, start_p: int) -> int:
+        if is_small:
+            return start_p + 8
+        rem = end_p % 8
+        return end_p if rem == 0 else end_p + (8 - rem)
+
+    dtype, nbytes, data_p, is_small = _read_tag(pos)
+    if dtype != 14:  # miMATRIX
+        raise ValueError(f"Expected miMATRIX (14) at {pos}, got {dtype}")
+    end_matrix = pos + 8 + nbytes
+
+    # 1. Array flags
+    _, fl_len, fl_p, fl_sm = _read_tag(data_p)
+    flags0 = struct.unpack_from("<I", buf, fl_p)[0]
+    mx_class = flags0 & 0xFF
+    p = _align8(fl_p + fl_len, fl_sm, data_p)
+
+    # 2. Dimensions
+    _, dm_len, dm_p, dm_sm = _read_tag(p)
+    dims = struct.unpack_from(f"<{dm_len // 4}i", buf, dm_p)
+    n_elems = 1
+    for d in dims:
+        n_elems *= max(0, int(d))
+    p = _align8(dm_p + dm_len, dm_sm, p)
+
+    # 3. Array name
+    _, nm_len, nm_p, nm_sm = _read_tag(p)
+    p = _align8(nm_p + nm_len, nm_sm, p)
+
+    if mx_class == 1:  # mxCELL_CLASS
+        items = []
+        for _ in range(n_elems):
+            if p >= end_matrix:
+                break
+            val, p = _decode_mimatrix_tree(buf, p)
+            items.append(val)
+        return items, end_matrix
+
+    if mx_class == 2:  # mxSTRUCT_CLASS
+        _, fnl_len, fnl_p, fnl_sm = _read_tag(p)
+        fn_len = struct.unpack_from("<i", buf, fnl_p)[0]
+        p = _align8(fnl_p + fnl_len, fnl_sm, p)
+        _, fns_len, fns_p, fns_sm = _read_tag(p)
+        n_fields = fns_len // fn_len if fn_len > 0 else 0
+        fnames = [
+            buf[fns_p + i * fn_len : fns_p + (i + 1) * fn_len].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            for i in range(n_fields)
+        ]
+        p = _align8(fns_p + fns_len, fns_sm, p)
+        structs = []
+        for _ in range(n_elems):
+            sdict = {}
+            for fn in fnames:
+                if p >= end_matrix:
+                    break
+                val, p = _decode_mimatrix_tree(buf, p)
+                sdict[fn] = val
+            structs.append(sdict)
+        return (structs[0] if len(structs) == 1 else structs), end_matrix
+
+    if mx_class == 4:  # mxCHAR_CLASS
+        if p >= end_matrix:
+            return "", end_matrix
+        dt, ch_len, ch_p, _ = _read_tag(p)
+        raw_ch = buf[ch_p : ch_p + ch_len]
+        if dt in (16, 4):  # miUTF16 / miUINT16
+            return raw_ch.decode("utf-16-le", errors="ignore"), end_matrix
+        return raw_ch.decode("latin1", errors="ignore"), end_matrix
+
+    if mx_class in (6, 7, 8, 9, 10, 11, 12, 13):  # Numeric classes
+        if p >= end_matrix:
+            return [], end_matrix
+        dt, num_len, num_p, _ = _read_tag(p)
+        fmt_map = {1: "b", 2: "B", 3: "h", 4: "H", 5: "i", 6: "I", 7: "f", 9: "d"}
+        fc = fmt_map.get(dt)
+        if fc is None:
+            return [], end_matrix
+        sz = struct.calcsize("<" + fc)
+        cnt = num_len // sz
+        return list(struct.unpack_from(f"<{cnt}{fc}", buf, num_p)), end_matrix
+
+    # Fallback for mxOBJECT / mxOPAQUE: try scanning nested miMATRIX if any
+    return None, end_matrix
+
+
 def _extract_expinfo_rows(mat: dict[str, Any], n_trials_expected: int) -> list[dict[str, Any]]:
     """Extract per-trial metadata rows from `expinfo` (plain struct or MCOS `table` in `__function_workspace__`)."""
-    import io
-
     # Case 1: Plain struct / dict if present directly
     exp = mat.get("expinfo", None)
     if exp is not None and hasattr(exp, "_fieldnames"):
@@ -285,70 +381,36 @@ def _extract_expinfo_rows(mat: dict[str, Any], n_trials_expected: int) -> list[d
     if len(raw_bytes) < 16:
         return []
 
-    hdr = b"MATLAB 5.0 MAT-file".ljust(124, b" ") + raw_bytes[:4]
-    fw_mat = sio.loadmat(io.BytesIO(hdr + raw_bytes[8:]), squeeze_me=False, struct_as_record=False)
+    tree, _ = _decode_mimatrix_tree(raw_bytes, 8)
 
-    # Walk decoded workspace objects to find (1) column data arrays of length `n_trials_expected`
-    # and (2) varnames string list of matching length.
-    col_lists: list[list[np.ndarray]] = []
+    col_lists: list[list[list[Any]]] = []
     varname_lists: list[list[str]] = []
 
     def _walk(obj: Any, depth: int = 0) -> None:
-        if depth > 6:
+        if depth > 8:
             return
-        if isinstance(obj, np.ndarray) and obj.dtype == object:
-            flat = list(obj.flat)
-            # Check if this is a list of strings (candidate varnames)
-            if 3 <= len(flat) <= 30 and all(isinstance(x, np.ndarray) and x.dtype.kind in ("U", "S") for x in flat):
-                strs = [_unwrap_mat_str(x) for x in flat]
-                if any("wav" in s.lower() or "attend" in s.lower() or "speak" in s.lower() for s in strs):
-                    varname_lists.append(strs)
-            # Check if this is a list of columns each having `n_trials_expected` elements
-            if 3 <= len(flat) <= 30:
-                cols_cand: list[np.ndarray] = []
-                ok = True
-                for c in flat:
-                    if isinstance(c, np.ndarray) and c.size == n_trials_expected:
-                        cols_cand.append(c.reshape(-1))
-                    else:
-                        ok = False
-                        break
-                if ok and cols_cand:
-                    col_lists.append(cols_cand)
-            for x in flat:
+        if isinstance(obj, list):
+            if 3 <= len(obj) <= 30 and all(isinstance(x, str) for x in obj):
+                if any("wav" in s.lower() or "attend" in s.lower() or "speak" in s.lower() for s in obj):
+                    varname_lists.append(obj)
+            if 3 <= len(obj) <= 30 and all(isinstance(x, list) and len(x) == n_trials_expected for x in obj):
+                col_lists.append(obj)
+            for x in obj:
                 _walk(x, depth + 1)
-        elif hasattr(obj, "_fieldnames"):
-            for fn in obj._fieldnames:
-                _walk(getattr(obj, fn), depth + 1)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _walk(v, depth + 1)
 
-    for k, v in fw_mat.items():
-        if not str(k).startswith("__"):
-            _walk(v)
-
+    _walk(tree)
     if not col_lists:
         return []
     cols_arr = col_lists[0]
-    vnames = None
-    for vn in varname_lists:
-        if len(vn) == len(cols_arr):
-            vnames = vn
-            break
-    if vnames is None:
-        vnames = [f"col_{i}" for i in range(len(cols_arr))]
+    vnames = next((vn for vn in varname_lists if len(vn) == len(cols_arr)), [f"col_{i}" for i in range(len(cols_arr))])
 
-    rows: list[dict[str, Any]] = []
-    for r in range(n_trials_expected):
-        row: dict[str, Any] = {}
-        for c_idx, cname in enumerate(vnames):
-            val = cols_arr[c_idx][r]
-            if isinstance(val, np.ndarray):
-                if val.dtype.kind in ("U", "S"):
-                    val = _unwrap_mat_str(val)
-                elif val.size == 1:
-                    val = val.flat[0]
-            row[cname] = val
-        rows.append(row)
-    return rows
+    return [
+        {vnames[c_idx]: cols_arr[c_idx][r] for c_idx in range(len(cols_arr))}
+        for r in range(n_trials_expected)
+    ]
 
 
 def _read_wav_16k(path: Path, target_samples: int | None = None) -> np.ndarray:

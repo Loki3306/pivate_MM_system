@@ -98,6 +98,21 @@ _F_IDX = {name: i for i, name in enumerate(FAST_CHANNELS)}
 _S_IDX = {name: i for i, name in enumerate(SLOW_CHANNELS)}
 
 
+def _ensure_torchaudio_speechbrain_compat() -> None:
+    """Shim torchaudio backend helpers removed in torchaudio >= 2.9 for SpeechBrain."""
+    try:
+        import torchaudio  # type: ignore
+
+        if not hasattr(torchaudio, "list_audio_backends"):
+            torchaudio.list_audio_backends = lambda: ["soundfile"]  # type: ignore[attr-defined]
+        if not hasattr(torchaudio, "get_audio_backend"):
+            torchaudio.get_audio_backend = lambda: "soundfile"  # type: ignore[attr-defined]
+        if not hasattr(torchaudio, "set_audio_backend"):
+            torchaudio.set_audio_backend = lambda _backend: None  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def _log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] [M1] {msg}", flush=True)
 
@@ -1216,11 +1231,18 @@ def main(argv: list[str] | None = None) -> int:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
+    _ensure_torchaudio_speechbrain_compat()
     env_info = _capture_env_info(args.out_dir)
     _log(f"GPUs={env_info['gpu_names']} | CPUs={env_info['cpu_count']} | git={env_info['git']['commit']}")
 
     if args.synthetic_smoke or not args.skip_smoke:
-        _log("Running fast pre-flight smoke gate (synthetic 2-speaker E2E) ...")
+        _log("Running fast pre-flight smoke gate (imports + SpeechBrain compat + synthetic 2-speaker E2E) ...")
+        import pandas  # noqa: F401
+        import pyarrow  # noqa: F401
+        import soundfile  # noqa: F401
+        from huggingface_hub import snapshot_download  # noqa: F401
+        from speechbrain.inference.separation import SepformerSeparation  # noqa: F401
+
         smoke_dir = args.out_dir / "_smoke_gate"
         t_sm = time.perf_counter()
         smoke_rep = run_realtime_eval(

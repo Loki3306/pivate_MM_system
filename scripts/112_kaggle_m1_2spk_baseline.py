@@ -99,7 +99,7 @@ _S_IDX = {name: i for i, name in enumerate(SLOW_CHANNELS)}
 
 
 def _ensure_torchaudio_speechbrain_compat() -> None:
-    """Shim torchaudio backend helpers removed in torchaudio >= 2.9 for SpeechBrain."""
+    """Shim torchaudio >= 2.9 and huggingface_hub >= 1.0 APIs for SpeechBrain 1.0.x."""
     try:
         import torchaudio  # type: ignore
 
@@ -109,6 +109,33 @@ def _ensure_torchaudio_speechbrain_compat() -> None:
             torchaudio.get_audio_backend = lambda: "soundfile"  # type: ignore[attr-defined]
         if not hasattr(torchaudio, "set_audio_backend"):
             torchaudio.set_audio_backend = lambda _backend: None  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        import functools
+        import inspect
+        import huggingface_hub  # type: ignore
+
+        sig = inspect.signature(huggingface_hub.hf_hub_download)
+        if "use_auth_token" not in sig.parameters:
+            orig_dl = huggingface_hub.hf_hub_download
+
+            @functools.wraps(orig_dl)
+            def _compat_hf_hub_download(*args: Any, **kwargs: Any) -> Any:
+                if "use_auth_token" in kwargs:
+                    tok = kwargs.pop("use_auth_token")
+                    if tok is not None and "token" not in kwargs:
+                        kwargs["token"] = tok
+                return orig_dl(*args, **kwargs)
+
+            huggingface_hub.hf_hub_download = _compat_hf_hub_download  # type: ignore[assignment]
+            try:
+                import huggingface_hub.file_download as _fd  # type: ignore
+
+                _fd.hf_hub_download = _compat_hf_hub_download  # type: ignore[assignment]
+            except Exception:
+                pass
     except Exception:
         pass
 

@@ -66,7 +66,32 @@ MONTAGE_INDICES: dict[str, list[int]] = {
     name: [MAESTRO_10_IDX[ch] for ch in chs] for name, chs in MAESTRO_MONTAGES.items()
 }
 MAESTRO_AZIMUTHS_DEG: tuple[float, ...] = (-67.5, -22.5, 22.5, 67.5)
+PINNED_MAESTRO_REV = "534710be3a1132a83774bb6a80b7bf3f69a6d511"
 _FAST_IDX: dict[str, int] = {c: i for i, c in enumerate(FAST_CHANNELS)}
+
+
+def _resolve_hf_token_silent() -> str | None:
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+
+        s = UserSecretsClient().get_secret("HF_TOKEN")
+        if s and s.strip():
+            os.environ["HF_TOKEN"] = s.strip()
+            return s.strip()
+    except Exception:
+        pass
+    try:
+        from huggingface_hub import get_token
+
+        t = get_token()
+        if t and t.strip():
+            return t.strip()
+    except Exception:
+        pass
+    return None
 
 
 def _log(msg: str) -> None:
@@ -147,7 +172,8 @@ def run_smoke_gate() -> dict[str, Any]:
         m = RefCAADModel(
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
             direction="past", norm_mode="step_layer", adversary=False,
-            n_classes=2, use_onset_audio=False, use_multilag=True, use_bilateral=True,
+            n_classes=2, eeg_backbone="ref_c", n_segments=5,
+            use_onset_audio=False, use_multilag=False, use_bilateral=True,
             audio_n_bands=8,
         ).eval()
         with torch.no_grad():
@@ -200,8 +226,16 @@ def build_or_load_maestro_10ch_cache(
             "trial_id": f"eval_{(int(t_num) % 100) + 1:03d}",
             "target_speaker_idx": int(tgt),
         })
-    if max_trials is not None:
-        trials_meta = trials_meta[: int(max_trials)]
+    # Stratify evenly across all 16 MAESTRO subjects when max_trials is set
+    if max_trials is not None and len(trials_meta) > int(max_trials):
+        by_subj: dict[str, list[dict[str, Any]]] = {}
+        for tm in trials_meta:
+            by_subj.setdefault(tm["subject_id"], []).append(tm)
+        per_s = max(1, int(max_trials) // max(1, len(by_subj)))
+        strat: list[dict[str, Any]] = []
+        for sid in sorted(by_subj.keys()):
+            strat.extend(by_subj[sid][:per_s])
+        trials_meta = strat
     if not trials_meta:
         raise RuntimeError(f"No trials discovered in {oof_npz_path}")
 
@@ -215,12 +249,16 @@ def build_or_load_maestro_10ch_cache(
             f"media/timing/subject={s}/trial={tr}.json",
             f"media/audio/{tr}/*.flac",
         ])
+    tok = _resolve_hf_token_silent()
     hf_root = Path(
         snapshot_download(
             repo_id="aspire-osu/maestro-eeg-dataset",
             repo_type="dataset",
+            revision=PINNED_MAESTRO_REV,
             allow_patterns=allow_pats,
             local_dir=str(hf_cache_dir),
+            max_workers=16,
+            token=tok,
         )
     )
 
@@ -419,8 +457,10 @@ def _train_fold_maestro(
         adversary=False,
         n_classes=2,
         norm_mode="step_layer",
+        eeg_backbone="ref_c",
+        n_segments=5,
         use_onset_audio=False,
-        use_multilag=True,
+        use_multilag=False,
         use_bilateral=True,
         audio_n_bands=8,
     ).to(dev)
@@ -518,7 +558,7 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--max-trials", type=int, default=None)
+    ap.add_argument("--max-trials", type=int, default=160, help="Stratified trials across all 16 MAESTRO subjects (10/subject default)")
     ap.add_argument("--smoke-only", action="store_true")
     args = ap.parse_args()
 

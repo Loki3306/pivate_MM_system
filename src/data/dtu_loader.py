@@ -1,21 +1,24 @@
 """Strictly causal loader & preprocessor for the raw DTU 2-speaker AAD dataset.
 
-Supports raw `.mat` (v5/v7 via `scipy.io.loadmat` and v7.3 via `h5py` if installed)
-and `.bdf`/`.edf` recordings paired with `EEG_Audio` `.wav` files.
+Uses the verified DTU raw BioSemi trigger parser (`select_competing_intervals_from_triggers`)
+and verified trial-to-audio mapping (`src/data/dtu_audio_mapping.json`) from `Loki3306/eeg_testing`,
+paired with our stateful causal DSP (`StatefulCausalEEGPreprocessor` & `StatefulCausalGammatonePreprocessor`).
 
 Key guarantees:
 1. Never uses TorchEEG / offline `filtfilt` / `sosfiltfilt` / zero-phase decimation.
-2. Verifies exact BioSemi channel names from raw metadata before channel selection;
-   never fabricates, duplicates, or interpolates missing electrodes.
-3. Applies montage-independent referencing (`external_mastoid` when recorded mastoids
-   are present separately, else `fixed_full_scalp_car` across all valid recorded scalp
-   channels *before* selecting `6/8/14/16` model channels).
-4. Uses `StatefulCausalEEGPreprocessor` (`512 -> 64 Hz`, 50 Hz notch, 1-40 Hz BP)
-   and `StatefulCausalGammatonePreprocessor(n_streams=2)` (`16 kHz -> 64 Hz`).
+2. Verifies all 64 BioSemi scalp channels and all requested `6 / 8 / 14 / 16` montage channels
+   verbatim from raw `.mat` metadata; never fabricates, duplicates, or interpolates channels.
+3. Applies montage-independent referencing (`fixed_full_scalp_car` across all 64 BioSemi scalp
+   channels *before* channel selection, excluding `EXG1..EXG8` and `Status`).
+4. Precomputes causal `16 kHz -> 64 Hz` 8-band Gammatone envelopes once per unique `.wav` file,
+   and assigns balanced 50/50 candidate slots so `target_idx` in `{0, 1}` is completely unbiased.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import json
 from pathlib import Path
 import re
 from typing import Any, Sequence
@@ -45,18 +48,44 @@ DTU_MONTAGES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_MASTOID_CANDIDATE_PAIRS: tuple[tuple[str, str], ...] = (
-    ("M1", "M2"),
-    ("EXG1", "EXG2"),
-    ("EX1", "EX2"),
-    ("A1", "A2"),
+# Authoritative 64-channel DTU BioSemi ActiveTwo scalp channels (verified against S1..S18.mat)
+DTU_SCALP_64_NAMES: tuple[str, ...] = (
+    "Fp1", "AF7", "AF3", "F1", "F3", "F5", "F7", "FT7", "FC5",
+    "FC3", "FC1", "C1", "C3", "C5", "T7", "TP7", "CP5",
+    "CP3", "CP1", "P1", "P3", "P5", "P7", "P9", "PO7",
+    "PO3", "O1", "Iz", "Oz", "POz", "Pz", "CPz", "Fpz",
+    "Fp2", "AF8", "AF4", "AFz", "Fz", "F2", "F4", "F6",
+    "F8", "FT8", "FC6", "FC4", "FC2", "FCz", "Cz", "C2",
+    "C4", "C6", "T8", "TP8", "CP6", "CP4", "CP2", "P2",
+    "P4", "P6", "P8", "P10", "PO8", "PO4", "O2",
 )
 
-_NON_SCALP_PREFIXES: tuple[str, ...] = (
-    "EXG", "EX1", "EX2", "EX3", "EX4", "EX5", "EX6", "EX7", "EX8",
-    "EOG", "HEOG", "VEOG", "ECG", "EMG", "GSR", "RESP", "TEMP", "ERG", "STATUS", "STI",
-    "M1", "M2", "A1", "A2",
-)
+# Single-talker / DSS noise baseline triggers in raw DTU BioSemi recordings
+NON_COMPETING_TRIGGERS: frozenset[int] = frozenset({252, 254})
+DEFAULT_AUDIO_MAPPING_PATH: Path = Path(__file__).resolve().parent / "dtu_audio_mapping.json"
+
+
+def _unwrap(val: Any) -> Any:
+    cur = val
+    while isinstance(cur, np.ndarray) and cur.size == 1:
+        cur = cur[0, 0] if cur.ndim == 2 else cur.flat[0]
+    return cur
+
+
+def select_competing_intervals_from_triggers(values_flat: Sequence[int]) -> list[int]:
+    """Identify the 60 competing-talker trial intervals out of the 70 raw event pairs."""
+    n_pairs = len(values_flat) // 2
+    return [
+        i
+        for i in range(n_pairs)
+        if values_flat[2 * i] not in NON_COMPETING_TRIGGERS and values_flat[2 * i] < 250
+    ]
+
+
+def load_dtu_audio_mapping(mapping_path: Path = DEFAULT_AUDIO_MAPPING_PATH) -> dict[str, Any]:
+    if not mapping_path.exists():
+        raise FileNotFoundError(f"Missing verified DTU audio mapping at {mapping_path}")
+    return json.loads(mapping_path.read_text(encoding="utf-8"))
 
 
 def discover_dtu_paths(search_root: Path = Path("/kaggle/input")) -> dict[str, Path | None]:
@@ -72,570 +101,220 @@ def discover_dtu_paths(search_root: Path = Path("/kaggle/input")) -> dict[str, P
         nl = p.name.lower()
         if eeg_dir is None and ("dtu" in nl and "eeg" in nl):
             eeg_dir = p
-        elif aud_dir is None and (nl in ("eeg_audio", "eeg-audio", "dtu_audio", "dtu-audio") or ("dtu" in nl and "aud" in nl)):
+        elif aud_dir is None and (
+            nl in ("eeg_audio", "eeg-audio", "dtu_audio", "dtu-audio")
+            or ("dtu" in nl and "aud" in nl)
+        ):
             aud_dir = p
 
     return {"eeg_dir": eeg_dir, "audio_dir": aud_dir}
 
 
-def _unwrap_mat_str(val: Any) -> str:
-    arr = np.asarray(val)
-    if arr.size == 0:
-        return ""
-    if arr.dtype.kind in ("U", "S"):
-        return str(arr.flat[0]).strip()
-    if arr.dtype == object:
-        return _unwrap_mat_str(arr.flat[0])
-    return str(arr.flat[0]).strip()
+def discover_dtu_subject_files(eeg_dir: Path) -> list[Path]:
+    """Discover `S1.mat..S18.mat` sorted numerically by subject index."""
+    candidates = [p for p in eeg_dir.rglob("*.mat") if "data_preproc" not in p.name.lower()]
+    valid = [p for p in candidates if p.stem.upper().startswith("S") and p.stem[1:].isdigit()]
+    by_stem = {p.stem.upper(): p for p in valid}
+    return sorted(by_stem.values(), key=lambda p: int(p.stem[1:]))
 
 
-def _extract_chan_names_from_mat_obj(obj: Any) -> list[str]:
-    """Best-effort extraction of EEG channel labels from DTU `.mat` struct."""
-    if hasattr(obj, "dim"):
-        dim = obj.dim
-        if hasattr(dim, "chan") and hasattr(dim.chan, "eeg"):
-            raw = np.asarray(dim.chan.eeg).reshape(-1)
-            return [_unwrap_mat_str(x) for x in raw if _unwrap_mat_str(x)]
-    if hasattr(obj, "label"):
-        raw = np.asarray(obj.label).reshape(-1)
-        return [_unwrap_mat_str(x) for x in raw if _unwrap_mat_str(x)]
-    if hasattr(obj, "chanlocs"):
-        cl = np.asarray(obj.chanlocs).reshape(-1)
-        names = []
-        for item in cl:
-            if hasattr(item, "labels"):
-                names.append(_unwrap_mat_str(item.labels))
-        if names:
-            return names
-    return []
-
-
-def _load_mat_any(path: Path) -> dict[str, Any]:
-    try:
-        return sio.loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    except NotImplementedError:
-        import h5py  # type: ignore
-
-        out: dict[str, Any] = {}
-        with h5py.File(str(path), "r") as f:
-            for k in f.keys():
-                out[k] = f[k]
-        raise RuntimeError(f"MATLAB v7.3 HDF5 file {path} requires custom h5py reader; keys={list(out.keys())}")
-
-
-def _index_audio_files(audio_dir: Path | None) -> dict[str, Path]:
+def index_dtu_audio_files(audio_dir: Path | None) -> dict[str, Path]:
     if audio_dir is None or not audio_dir.exists():
         return {}
-    mapping: dict[str, Path] = {}
+    out: dict[str, Path] = {}
     for ext in ("*.wav", "*.flac"):
         for fp in sorted(audio_dir.rglob(ext)):
-            mapping[fp.stem.lower()] = fp
-            mapping[fp.name.lower()] = fp
-    return mapping
-
-
-def _is_scalp_channel(ch: str) -> bool:
-    cu = ch.strip().upper()
-    return not any(cu == p or cu.startswith(p) for p in _NON_SCALP_PREFIXES)
+            out[fp.name.lower()] = fp
+            out[fp.stem.lower()] = fp
+    return out
 
 
 def resolve_dtu_reference(ch_names: Sequence[str]) -> tuple[str, tuple[str, ...]]:
-    """Choose montage-independent reference: external mastoids if present, else fixed full-scalp CAR."""
+    """Return montage-independent 64-channel full-scalp CAR (excluding EXG1..8 and Status)."""
     upper_map = {str(c).strip().upper(): str(c).strip() for c in ch_names}
-    for m1, m2 in _MASTOID_CANDIDATE_PAIRS:
-        if m1 in upper_map and m2 in upper_map:
-            return "external_mastoid", (upper_map[m1], upper_map[m2])
-    scalp = tuple(str(c).strip() for c in ch_names if _is_scalp_channel(str(c)))
-    if len(scalp) < 16:
-        raise ValueError(f"Too few valid scalp channels ({len(scalp)}) for fixed_full_scalp_car in {list(ch_names)}")
-    return "fixed_full_scalp_car", scalp
+    missing_scalp = [c for c in DTU_SCALP_64_NAMES if c.upper() not in upper_map]
+    if missing_scalp:
+        raise ValueError(f"Missing BioSemi scalp channels for 64-ch fixed CAR: {missing_scalp}")
+    resolved_64 = tuple(upper_map[c.upper()] for c in DTU_SCALP_64_NAMES)
+    return "fixed_full_scalp_car", resolved_64
 
 
 def verify_dtu_montages(ch_names: Sequence[str]) -> dict[str, list[str]]:
     """Verify every channel in DTU_6 / DTU_8 / DTU_14 / DTU_16 exists verbatim in `ch_names`."""
     upper_set = {str(c).strip().upper() for c in ch_names}
-    missing_by_cfg: dict[str, list[str]] = {}
-    for cfg_name, chs in DTU_MONTAGES.items():
-        missing = [ch for ch in chs if ch.upper() not in upper_set]
-        missing_by_cfg[cfg_name] = missing
-    return missing_by_cfg
+    return {
+        cfg_name: [ch for ch in chs if ch.upper() not in upper_set]
+        for cfg_name, chs in DTU_MONTAGES.items()
+    }
+
+
+def _extract_raw_subject_struct(mat_path: Path) -> tuple[Any, list[str], int, np.ndarray, list[tuple[int, int, int]]]:
+    """Load `S{i}.mat` using `squeeze_me=False, struct_as_record=False` matching `eeg_testing`."""
+    mat = sio.loadmat(str(mat_path), struct_as_record=False, squeeze_me=False)
+    if "data" not in mat:
+        raise KeyError(f"Missing 'data' struct in {mat_path}; keys={list(mat.keys())}")
+    data = mat["data"][0, 0]
+    fs_eeg = int(round(float(_unwrap(data.fsample[0, 0].eeg)))) if hasattr(data, "fsample") else 512
+
+    ch_names: list[str] = []
+    if hasattr(data, "dim") and hasattr(data.dim[0, 0], "chan") and hasattr(data.dim[0, 0].chan[0, 0], "eeg"):
+        for item in data.dim[0, 0].chan[0, 0].eeg[0, 0].ravel():
+            ch_names.append(str(_unwrap(item)).strip())
+    if not ch_names:
+        raise ValueError(f"Could not extract channel labels from {mat_path}")
+
+    eeg_obj = data.eeg
+    if isinstance(eeg_obj, np.ndarray) and eeg_obj.dtype == object and eeg_obj.size == 1:
+        raw_sig = np.asarray(eeg_obj[0, 0], dtype=np.float64)
+    else:
+        raw_sig = np.asarray(eeg_obj, dtype=np.float64)
+    if raw_sig.ndim != 2:
+        raise ValueError(f"Expected 2D continuous EEG in {mat_path}, got shape={raw_sig.shape}")
+    if raw_sig.shape[0] == len(ch_names) and raw_sig.shape[1] != len(ch_names):
+        raw_sig = raw_sig.T
+
+    ev = data.event[0, 0].eeg[0, 0]
+    samples = ev.sample.ravel()
+    values = [int(_unwrap(v)) for v in ev.value.ravel()]
+    comp_indices = select_competing_intervals_from_triggers(values)
+
+    trial_spans: list[tuple[int, int, int]] = []
+    for t_idx, r_idx in enumerate(comp_indices):
+        s0 = max(0, int(_unwrap(samples[2 * r_idx])) - 1)
+        s1 = min(int(raw_sig.shape[0]), int(_unwrap(samples[2 * r_idx + 1])))
+        trial_spans.append((t_idx, s0, s1))
+    return mat, ch_names, fs_eeg, raw_sig, trial_spans
 
 
 def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[str, Any]:
-    """Inspect raw DTU EEG & audio files, channel metadata, sampling rates, and montage availability."""
-    mat_files = sorted(eeg_dir.rglob("*.mat"))
-    bdf_files = sorted(eeg_dir.rglob("*.bdf"))
-    edf_files = sorted(eeg_dir.rglob("*.edf"))
-    aud_map = _index_audio_files(audio_dir)
+    """Inspect raw DTU EEG & audio files, channel metadata, trigger counts, and audio pairing."""
+    subj_files = discover_dtu_subject_files(eeg_dir)
+    aud_idx = index_dtu_audio_files(audio_dir)
+    mapping = load_dtu_audio_mapping()
 
     summary: dict[str, Any] = {
         "eeg_dir": str(eeg_dir),
         "audio_dir": str(audio_dir) if audio_dir is not None else None,
-        "n_mat": len(mat_files),
-        "n_bdf": len(bdf_files),
-        "n_edf": len(edf_files),
-        "n_audio_files": len(aud_map) // 2,
+        "n_subject_files": len(subj_files),
+        "n_audio_files": len(set(aud_idx.values())),
         "sample_file": None,
         "fs_eeg": None,
         "n_channels": 0,
-        "ch_names": [],
+        "eeg_shape": None,
+        "n_competing_trials": 0,
+        "matched_audio_trials_s1": 0,
         "ref_mode": None,
-        "ref_channels": [],
+        "n_ref_channels": 0,
         "missing_by_cfg": {},
     }
+    if not subj_files:
+        return summary
 
-    if mat_files:
-        fp = mat_files[0]
-        summary["sample_file"] = fp.name
-        mat = _load_mat_any(fp)
-        summary["mat_top_keys"] = [k for k in mat.keys() if not k.startswith("__")]
-        summary["eeg_dir_other_files"] = [p.name for p in sorted(eeg_dir.rglob("*")) if p.is_file() and not re.match(r"^S\d+\.mat$", p.name, re.I)][:20]
-        summary["audio_dir_other_files"] = [p.name for p in sorted(audio_dir.rglob("*")) if p.is_file() and p.suffix.lower() not in (".wav", ".flac")][:20] if audio_dir else []
-        none_obj = mat.get("None", None)
-        summary["mat_none_info"] = f"{type(none_obj).__name__}:{str(none_obj)[:150]}" if none_obj is not None else None
-        fw = mat.get("__function_workspace__", None)
-        if fw is not None:
-            import io
+    fp = subj_files[0]
+    mat, ch_names, fs_eeg, raw_sig, trial_spans = _extract_raw_subject_struct(fp)
+    ref_mode, ref_chs = resolve_dtu_reference(ch_names)
+    missing = verify_dtu_montages(ch_names)
 
-            raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
-            summary["fw_size"] = len(raw_bytes)
-            hdr = b"MATLAB 5.0 MAT-file".ljust(124, b" ") + raw_bytes[:4]
-            fw_mat = sio.loadmat(io.BytesIO(hdr + raw_bytes[8:]), squeeze_me=True, struct_as_record=False)
-            fw_keys = [k for k in fw_mat.keys() if not k.startswith("__")]
-            summary["fw_parsed"] = {
-                k: f"{type(fw_mat[k]).__name__}:{np.asarray(fw_mat[k]).shape}:{str(fw_mat[k])[:200]}"
-                for k in fw_keys
-            }
-        data_obj = mat.get("data", mat.get("preproc", None))
-        if data_obj is not None:
-            ch_names = _extract_chan_names_from_mat_obj(data_obj)
-            fs_val = getattr(data_obj, "fsample", None)
-            if hasattr(fs_val, "eeg"):
-                fs_eeg = int(round(float(fs_val.eeg)))
-            elif fs_val is not None:
-                fs_eeg = int(round(float(np.asarray(fs_val).flat[0])))
-            else:
-                fs_eeg = 512
-            summary["fs_eeg"] = fs_eeg
-            summary["ch_names"] = ch_names
-            summary["n_channels"] = len(ch_names)
-            eeg_raw = getattr(data_obj, "eeg", None)
-            summary["eeg_type"] = type(eeg_raw).__name__
-            summary["eeg_shape"] = list(np.asarray(eeg_raw).shape) if eeg_raw is not None and not isinstance(eeg_raw, list) else f"list({len(eeg_raw)})"
-            summary["data_fields"] = list(getattr(data_obj, "_fieldnames", []))
-            ev = getattr(data_obj, "event", None)
-            if ev is not None and hasattr(ev, "eeg"):
-                ev_arr = np.asarray(ev.eeg).reshape(-1)
-                summary["n_events"] = int(len(ev_arr))
-                ev_samples = []
-                for it in ev_arr[:3]:
-                    val = getattr(it, "value", None)
-                    fnames = getattr(val, "_fieldnames", None) if val is not None else None
-                    if fnames:
-                        v_dict = {k: str(getattr(val, k))[:60] for k in fnames}
-                    else:
-                        v_dict = {"raw": str(val)[:120]}
-                    ev_samples.append({
-                        "sample": getattr(it, "sample", None),
-                        "duration": getattr(it, "duration", None),
-                        "value": v_dict,
-                    })
-                summary["event_samples"] = ev_samples
-            summary["audio_sample_files"] = [fp.name for fp in sorted(set(aud_map.values()))[:6]]
-            if ch_names:
-                ref_mode, ref_chs = resolve_dtu_reference(ch_names)
-                summary["ref_mode"] = ref_mode
-                summary["ref_channels"] = list(ref_chs)
-                summary["missing_by_cfg"] = verify_dtu_montages(ch_names)
-    elif bdf_files or edf_files:
-        import mne  # type: ignore
+    sub_key = fp.stem.upper()
+    matched = 0
+    for t_idx, _, _ in trial_spans:
+        t_info = mapping.get(sub_key, {}).get(f"trial_{t_idx}", {})
+        fa = str(t_info.get("wavA", {}).get("filename", "")).lower()
+        fb = str(t_info.get("wavB", {}).get("filename", "")).lower()
+        if fa in aud_idx and fb in aud_idx:
+            matched += 1
 
-        fp = bdf_files[0] if bdf_files else edf_files[0]
-        summary["sample_file"] = fp.name
-        raw = mne.io.read_raw_bdf(str(fp), preload=False, verbose="ERROR") if fp.suffix.lower() == ".bdf" else mne.io.read_raw_edf(str(fp), preload=False, verbose="ERROR")
-        ch_names = [str(c).strip() for c in raw.ch_names]
-        summary["fs_eeg"] = int(round(float(raw.info["sfreq"])))
-        summary["ch_names"] = ch_names
-        summary["n_channels"] = len(ch_names)
-        ref_mode, ref_chs = resolve_dtu_reference(ch_names)
-        summary["ref_mode"] = ref_mode
-        summary["ref_channels"] = list(ref_chs)
-        summary["missing_by_cfg"] = verify_dtu_montages(ch_names)
-
+    summary.update({
+        "sample_file": fp.name,
+        "fs_eeg": fs_eeg,
+        "n_channels": len(ch_names),
+        "eeg_shape": list(raw_sig.shape),
+        "n_competing_trials": len(trial_spans),
+        "matched_audio_trials_s1": matched,
+        "ref_mode": ref_mode,
+        "n_ref_channels": len(ref_chs),
+        "missing_by_cfg": missing,
+    })
+    del mat, raw_sig
+    gc.collect()
     return summary
 
 
-def _decode_mimatrix_tree(buf: bytes, pos: int) -> tuple[Any, int]:
-    """Pure-Python MAT-v5 miMATRIX parser (handles anonymous MCOS workspace cells/structs/numerics)."""
-    import struct
-
-    def _read_tag(p: int) -> tuple[int, int, int, bool]:
-        t_raw, l_raw = struct.unpack_from("<II", buf, p)
-        if (t_raw >> 16) != 0:
-            # Small data element format: upper 2 bytes = nbytes, lower 2 bytes = dtype
-            dtype = t_raw & 0xFFFF
-            nbytes = (t_raw >> 16) & 0xFFFF
-            return dtype, nbytes, p + 4, True
-        return t_raw, l_raw, p + 8, False
-
-    def _align8(end_p: int, is_small: bool, start_p: int) -> int:
-        if is_small:
-            return start_p + 8
-        rem = end_p % 8
-        return end_p if rem == 0 else end_p + (8 - rem)
-
-    dtype, nbytes, data_p, is_small = _read_tag(pos)
-    if dtype != 14:  # miMATRIX
-        raise ValueError(f"Expected miMATRIX (14) at {pos}, got {dtype}")
-    end_matrix = pos + 8 + nbytes
-
-    # 1. Array flags
-    _, fl_len, fl_p, fl_sm = _read_tag(data_p)
-    flags0 = struct.unpack_from("<I", buf, fl_p)[0]
-    mx_class = flags0 & 0xFF
-    p = _align8(fl_p + fl_len, fl_sm, data_p)
-
-    # 2. Dimensions
-    _, dm_len, dm_p, dm_sm = _read_tag(p)
-    dims = struct.unpack_from(f"<{dm_len // 4}i", buf, dm_p)
-    n_elems = 1
-    for d in dims:
-        n_elems *= max(0, int(d))
-    p = _align8(dm_p + dm_len, dm_sm, p)
-
-    # 3. Array name
-    _, nm_len, nm_p, nm_sm = _read_tag(p)
-    p = _align8(nm_p + nm_len, nm_sm, p)
-
-    if mx_class == 1:  # mxCELL_CLASS
-        items = []
-        for _ in range(n_elems):
-            if p >= end_matrix:
-                break
-            val, p = _decode_mimatrix_tree(buf, p)
-            items.append(val)
-        return items, end_matrix
-
-    if mx_class == 2:  # mxSTRUCT_CLASS
-        _, fnl_len, fnl_p, fnl_sm = _read_tag(p)
-        fn_len = struct.unpack_from("<i", buf, fnl_p)[0]
-        p = _align8(fnl_p + fnl_len, fnl_sm, p)
-        _, fns_len, fns_p, fns_sm = _read_tag(p)
-        n_fields = fns_len // fn_len if fn_len > 0 else 0
-        fnames = [
-            buf[fns_p + i * fn_len : fns_p + (i + 1) * fn_len].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
-            for i in range(n_fields)
-        ]
-        p = _align8(fns_p + fns_len, fns_sm, p)
-        structs = []
-        for _ in range(n_elems):
-            sdict = {}
-            for fn in fnames:
-                if p >= end_matrix:
-                    break
-                val, p = _decode_mimatrix_tree(buf, p)
-                sdict[fn] = val
-            structs.append(sdict)
-        return (structs[0] if len(structs) == 1 else structs), end_matrix
-
-    if mx_class == 4:  # mxCHAR_CLASS
-        if p >= end_matrix:
-            return "", end_matrix
-        dt, ch_len, ch_p, _ = _read_tag(p)
-        raw_ch = buf[ch_p : ch_p + ch_len]
-        if dt in (16, 4):  # miUTF16 / miUINT16
-            return raw_ch.decode("utf-16-le", errors="ignore"), end_matrix
-        return raw_ch.decode("latin1", errors="ignore"), end_matrix
-
-    if mx_class in (6, 7, 8, 9, 10, 11, 12, 13):  # Numeric classes
-        if p >= end_matrix:
-            return [], end_matrix
-        dt, num_len, num_p, _ = _read_tag(p)
-        fmt_map = {1: "b", 2: "B", 3: "h", 4: "H", 5: "i", 6: "I", 7: "f", 9: "d"}
-        fc = fmt_map.get(dt)
-        if fc is None:
-            return [], end_matrix
-        sz = struct.calcsize("<" + fc)
-        cnt = num_len // sz
-        return list(struct.unpack_from(f"<{cnt}{fc}", buf, num_p)), end_matrix
-
-    # Fallback for mxOBJECT / mxOPAQUE: try scanning nested miMATRIX if any
-    return None, end_matrix
-
-
-def _extract_expinfo_rows(mat: dict[str, Any], n_trials_expected: int) -> list[dict[str, Any]]:
-    """Extract per-trial metadata rows from `expinfo` (plain struct or MCOS `table` in `__function_workspace__`)."""
-    # Case 1: Plain struct / dict if present directly
-    exp = mat.get("expinfo", None)
-    if exp is not None and hasattr(exp, "_fieldnames"):
-        fnames = list(exp._fieldnames)
-        cols = {k: np.asarray(getattr(exp, k)).reshape(-1) for k in fnames}
-        if cols and len(next(iter(cols.values()))) == n_trials_expected:
-            return [{k: cols[k][i] for k in fnames} for i in range(n_trials_expected)]
-
-    # Case 2: MATLAB MCOS `table` inside `__function_workspace__`
-    fw = mat.get("__function_workspace__", None)
-    if fw is None:
-        return []
-    raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
-    if len(raw_bytes) < 16:
-        return []
-
-    tree, _ = _decode_mimatrix_tree(raw_bytes, 8)
-
-    col_lists: list[list[list[Any]]] = []
-    varname_lists: list[list[str]] = []
-
-    def _walk(obj: Any, depth: int = 0) -> None:
-        if depth > 8:
-            return
-        if isinstance(obj, list):
-            if 3 <= len(obj) <= 30 and all(isinstance(x, str) for x in obj):
-                if any("wav" in s.lower() or "attend" in s.lower() or "speak" in s.lower() for s in obj):
-                    varname_lists.append(obj)
-            if 3 <= len(obj) <= 30 and all(isinstance(x, list) and len(x) == n_trials_expected for x in obj):
-                col_lists.append(obj)
-            for x in obj:
-                _walk(x, depth + 1)
-        elif isinstance(obj, dict):
-            for v in obj.values():
-                _walk(v, depth + 1)
-
-    _walk(tree)
-    if not col_lists:
-        return []
-    cols_arr = col_lists[0]
-    vnames = next((vn for vn in varname_lists if len(vn) == len(cols_arr)), [f"col_{i}" for i in range(len(cols_arr))])
-
-    return [
-        {vnames[c_idx]: cols_arr[c_idx][r] for c_idx in range(len(cols_arr))}
-        for r in range(n_trials_expected)
-    ]
-
-
-def _read_wav_16k(path: Path, target_samples: int | None = None) -> np.ndarray:
-    wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
+def extract_causal_gammatone_8band_64hz(wav_path: Path, chunk_sec: float = 0.5) -> np.ndarray:
+    """Causally convert a single `.wav` file -> `(T_64, 8)` normalized 64 Hz Gammatone envelope."""
+    wav, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
     if int(sr) != 16000:
         wav = TAF.resample(torch.from_numpy(wav).unsqueeze(0), int(sr), 16000).squeeze(0).numpy()
-    wav = np.asarray(wav, dtype=np.float64)
-    if target_samples is not None:
-        if len(wav) < target_samples:
-            wav = np.pad(wav, (0, target_samples - len(wav)))
-        wav = wav[:target_samples]
-    return wav
+    wav64 = np.asarray(wav, dtype=np.float64)
 
-
-def load_dtu_subject_raw_trials(
-    subject_file: Path,
-    audio_dir: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Load raw trials `(eeg_tc, ch_names, fs_eeg, wav_a_16k, wav_b_16k, target_idx, subject_id, trial_id)`."""
-    aud_map = _index_audio_files(audio_dir)
-    subj_match = re.search(r"(\d+)", subject_file.stem)
-    subj_id = f"S{int(subj_match.group(1)):02d}" if subj_match else subject_file.stem
-
-    if subject_file.suffix.lower() != ".mat":
-        raise NotImplementedError(
-            f"Unsupported raw DTU file extension {subject_file.suffix}; inspect schema first."
-        )
-
-    mat = _load_mat_any(subject_file)
-    data_obj = mat.get("data", None)
-    if data_obj is None:
-        raise KeyError(f"Expected 'data' struct in {subject_file}, keys={list(mat.keys())}")
-
-    ch_names = _extract_chan_names_from_mat_obj(data_obj)
-    if not ch_names:
-        raise ValueError(f"Could not extract channel names from {subject_file}")
-
-    fs_val = getattr(data_obj, "fsample", None)
-    if hasattr(fs_val, "eeg"):
-        fs_eeg = int(round(float(fs_val.eeg)))
-        fs_aud = int(round(float(getattr(fs_val, "wavA", getattr(fs_val, "audio", 16000)))))
-    elif fs_val is not None:
-        fs_eeg = int(round(float(np.asarray(fs_val).flat[0])))
-        fs_aud = 16000
-    else:
-        fs_eeg, fs_aud = 512, 16000
-
-    eeg_field = getattr(data_obj, "eeg", None)
-    if eeg_field is None:
-        raise KeyError(f"No 'eeg' field in {subject_file}")
-
-    # Continuous DTU recording `(N_total, C)` with `data.event.eeg.sample` pairs + `expinfo` table
-    eeg_arr_full = np.asarray(eeg_field)
-    if eeg_arr_full.ndim == 2 and eeg_arr_full.dtype != object and eeg_arr_full.shape[0] > 100000:
-        if eeg_arr_full.shape[0] == len(ch_names) and eeg_arr_full.shape[1] != len(ch_names):
-            eeg_arr_full = eeg_arr_full.T
-        ev = getattr(data_obj, "event", None)
-        if ev is None or not hasattr(ev, "eeg"):
-            raise KeyError(f"Continuous EEG in {subject_file} missing data.event.eeg")
-        ev_item = np.asarray(ev.eeg).reshape(-1)[0]
-        samples = np.asarray(ev_item.sample, dtype=np.int64).reshape(-1)
-        if len(samples) % 2 != 0:
-            raise ValueError(f"Expected even number of start/end event samples, got {len(samples)} in {subject_file}")
-        n_raw_trials = len(samples) // 2
-        exp_rows = _extract_expinfo_rows(mat, n_trials_expected=n_raw_trials)
-        if len(exp_rows) != n_raw_trials:
-            raise ValueError(
-                f"Failed to extract expinfo table ({len(exp_rows)} rows vs {n_raw_trials} trial intervals) in {subject_file}"
-            )
-
-        trials: list[dict[str, Any]] = []
-        for t_idx in range(n_raw_trials):
-            s0 = max(0, int(samples[2 * t_idx]) - 1)
-            s1 = min(int(eeg_arr_full.shape[0]), int(samples[2 * t_idx + 1]))
-            if s1 <= s0 + fs_eeg * 10:
-                continue
-            row = exp_rows[t_idx]
-            # Normalize keys case-insensitively
-            rmap = {str(k).lower(): v for k, v in row.items()}
-            # Identify wav files & check 2-speaker competing speech (skip dss.wav noise trials)
-            wav_m = str(rmap.get("wavfile_male", rmap.get("wav_male", ""))).strip()
-            wav_f = str(rmap.get("wavfile_female", rmap.get("wav_female", ""))).strip()
-            if not wav_m or not wav_f:
-                wav_candidates = [str(v).strip() for v in row.values() if isinstance(v, str) and v.lower().endswith(".wav")]
-                if len(wav_candidates) >= 2:
-                    wav_m, wav_f = wav_candidates[0], wav_candidates[1]
-            if "dss.wav" in (wav_m.lower(), wav_f.lower()):
-                continue
-            n_spk = rmap.get("n_speakers", rmap.get("nspeakers", 2))
-            if int(n_spk) != 2:
-                continue
-
-            att_mf = rmap.get("attend_mf", rmap.get("attend_lr", None))
-            if att_mf is None:
-                raise KeyError(f"Missing attend_mf/attend_lr in expinfo row keys={list(row.keys())}")
-            lbl = int(att_mf) - 1 if int(att_mf) in (1, 2) else int(att_mf)
-            if lbl not in (0, 1):
-                continue
-
-            pa = aud_map.get(wav_m.lower()) or aud_map.get(Path(wav_m).stem.lower())
-            pb = aud_map.get(wav_f.lower()) or aud_map.get(Path(wav_f).stem.lower())
-            if pa is None or pb is None:
-                raise FileNotFoundError(f"Audio files not found in {audio_dir} for trial {t_idx}: ({wav_m}, {wav_f})")
-
-            seg = np.nan_to_num(eeg_arr_full[s0:s1].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-            n_aud_16k = int(round((float(seg.shape[0]) / float(fs_eeg)) * 16000.0))
-            wa = _read_wav_16k(pa, target_samples=n_aud_16k)
-            wb = _read_wav_16k(pb, target_samples=n_aud_16k)
-            trials.append({
-                "subject_id": subj_id,
-                "trial_id": f"{subj_id}_T{len(trials):02d}",
-                "trial_idx": int(t_idx),
-                "eeg_raw_tc": seg,
-                "ch_names": ch_names,
-                "fs_eeg": fs_eeg,
-                "wav_a_16k": wa,
-                "wav_b_16k": wb,
-                "target_idx": lbl,
-            })
-        return trials
-
-    eeg_list = list(eeg_field) if isinstance(eeg_field, (list, tuple, np.ndarray)) and np.asarray(eeg_field, dtype=object).dtype == object else [eeg_field]
-
-    wav_a_field = getattr(data_obj, "wavA", None)
-    wav_b_field = getattr(data_obj, "wavB", None)
-    wav_a_list = list(wav_a_field) if wav_a_field is not None and np.asarray(wav_a_field, dtype=object).dtype == object else ([wav_a_field] * len(eeg_list) if wav_a_field is not None else [None] * len(eeg_list))
-    wav_b_list = list(wav_b_field) if wav_b_field is not None and np.asarray(wav_b_field, dtype=object).dtype == object else ([wav_b_field] * len(eeg_list) if wav_b_field is not None else [None] * len(eeg_list))
-
-    # Extract attended speaker labels from `data.event.eeg` (attend_mf: 1=male, 2=female or attend_lr)
-    labels: list[int] = []
-    ev = getattr(data_obj, "event", None)
-    if ev is not None and hasattr(ev, "eeg"):
-        ev_arr = np.asarray(ev.eeg).reshape(-1)
-        for item in ev_arr:
-            if hasattr(item, "value"):
-                val = item.value
-                lbl = None
-                if hasattr(val, "attend_mf"):
-                    lbl = int(np.asarray(val.attend_mf).flat[0]) - 1
-                elif hasattr(val, "attend_lr"):
-                    lbl = int(np.asarray(val.attend_lr).flat[0]) - 1
-                if lbl in (0, 1):
-                    labels.append(lbl)
-
-    # Fallback: `attend_mf` / `attend_lr` directly on `data`
-    if len(labels) != len(eeg_list):
-        for attr in ("attend_mf", "attend_lr", "attended"):
-            if hasattr(data_obj, attr):
-                arr = np.asarray(getattr(data_obj, attr)).reshape(-1)
-                if len(arr) == len(eeg_list):
-                    labels = [int(x) - 1 if int(x) in (1, 2) else int(x) for x in arr]
-                    break
-
-    if len(labels) != len(eeg_list):
-        raise ValueError(
-            f"Could not align attended labels ({len(labels)}) with EEG trials ({len(eeg_list)}) in {subject_file}"
-        )
-
-    trials: list[dict[str, Any]] = []
-    for t_idx, eeg_raw in enumerate(eeg_list):
-        eeg_arr = np.asarray(eeg_raw, dtype=np.float64)
-        if eeg_arr.ndim != 2:
+    aud_prep = StatefulCausalGammatonePreprocessor(n_streams=2, norm_mode="expanding")
+    step = max(1600, int(round(chunk_sec * 16000)))
+    chunks_out: list[np.ndarray] = []
+    for s0 in range(0, len(wav64), step):
+        seg = wav64[s0 : s0 + step]
+        if len(seg) < 64:
             continue
-        if eeg_arr.shape[0] == len(ch_names) and eeg_arr.shape[1] != len(ch_names):
-            eeg_arr = eeg_arr.T
-        n_samp = int(eeg_arr.shape[0])
-        dur_sec = float(n_samp) / float(fs_eeg)
-        n_aud_16k = int(round(dur_sec * 16000.0))
-
-        wa_raw = wav_a_list[t_idx]
-        wb_raw = wav_b_list[t_idx]
-        if wa_raw is not None and wb_raw is not None and np.asarray(wa_raw).size > 100 and np.asarray(wb_raw).size > 100:
-            wa = np.asarray(wa_raw, dtype=np.float64).reshape(-1)
-            wb = np.asarray(wb_raw, dtype=np.float64).reshape(-1)
-            if fs_aud != 16000:
-                wa = TAF.resample(torch.from_numpy(wa).unsqueeze(0), fs_aud, 16000).squeeze(0).numpy()
-                wb = TAF.resample(torch.from_numpy(wb).unsqueeze(0), fs_aud, 16000).squeeze(0).numpy()
-        else:
-            # Lookup by filename in `EEG_Audio` if embedded wavs are paths or missing
-            wa_name = _unwrap_mat_str(wa_raw).lower() if wa_raw is not None else ""
-            wb_name = _unwrap_mat_str(wb_raw).lower() if wb_raw is not None else ""
-            pa = aud_map.get(wa_name) or aud_map.get(Path(wa_name).stem.lower())
-            pb = aud_map.get(wb_name) or aud_map.get(Path(wb_name).stem.lower())
-            if pa is None or pb is None:
-                raise FileNotFoundError(
-                    f"Trial {t_idx} in {subject_file} has no embedded waveforms and audio files not matched ({wa_name}, {wb_name})"
-                )
-            wa = _read_wav_16k(pa, target_samples=n_aud_16k)
-            wb = _read_wav_16k(pb, target_samples=n_aud_16k)
-
-        wa = np.pad(wa, (0, max(0, n_aud_16k - len(wa))))[:n_aud_16k]
-        wb = np.pad(wb, (0, max(0, n_aud_16k - len(wb))))[:n_aud_16k]
-
-        trials.append({
-            "subject_id": subj_id,
-            "trial_id": f"{subj_id}_T{t_idx:02d}",
-            "trial_idx": int(t_idx),
-            "eeg_raw_tc": np.nan_to_num(eeg_arr, nan=0.0, posinf=0.0, neginf=0.0),
-            "ch_names": ch_names,
-            "fs_eeg": fs_eeg,
-            "wav_a_16k": wa,
-            "wav_b_16k": wb,
-            "target_idx": int(labels[t_idx]),
-        })
-    return trials
+        out_64 = aud_prep.process_single_stream_chunk(0, seg, emit_64hz=True)
+        if len(out_64) > 0:
+            aud_prep.normalizers[0].update(out_64)
+            chunks_out.append(aud_prep.normalizers[0].normalize_window(out_64))
+    if not chunks_out:
+        return np.zeros((0, 8), dtype=np.float32)
+    return np.concatenate(chunks_out, axis=0).astype(np.float32)
 
 
-def process_dtu_trial_causal_64hz(
-    trial: dict[str, Any],
+def precompute_dtu_audio_bank(
+    subject_files: Sequence[Path],
+    audio_dir: Path,
+    mapping: dict[str, Any] | None = None,
+    max_workers: int = 4,
+) -> dict[str, np.ndarray]:
+    """Precompute causal 64 Hz 8-band Gammatone envelopes once for all unique DTU WAV files."""
+    if mapping is None:
+        mapping = load_dtu_audio_mapping()
+    aud_idx = index_dtu_audio_files(audio_dir)
+
+    needed: dict[str, Path] = {}
+    for fp in subject_files:
+        s_key = fp.stem.upper()
+        s_map = mapping.get(s_key, {})
+        for t_info in s_map.values():
+            for k in ("wavA", "wavB"):
+                fn = str(t_info.get(k, {}).get("filename", "")).lower()
+                if fn and fn in aud_idx and fn not in needed:
+                    needed[fn] = aud_idx[fn]
+
+    if not needed:
+        raise FileNotFoundError(f"No matching DTU .wav files found in {audio_dir}")
+
+    keys = sorted(needed.keys())
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
+        arrs = list(ex.map(lambda fn: extract_causal_gammatone_8band_64hz(needed[fn]), keys))
+    return dict(zip(keys, arrs))
+
+
+def process_dtu_subject_causal_64hz(
+    subject_file: Path,
+    audio_bank: dict[str, np.ndarray],
+    mapping: dict[str, Any] | None = None,
     *,
     channels_16: Sequence[str] = DTU_MONTAGES["DTU_16"],
     notch_hz: float = 50.0,
-    norm_mode: str = "rolling_30s",
     chunk_sec: float = 0.5,
-) -> dict[str, Any]:
-    """Causally preprocess raw DTU trial (`512 -> 64 Hz` EEG + `16 kHz -> 64 Hz` 2-spk audio).
+    max_trials: int | None = None,
+) -> list[dict[str, Any]]:
+    """Causally preprocess all competing trials of one DTU subject (`512 -> 64 Hz`, 64-ch fixed CAR)."""
+    if mapping is None:
+        mapping = load_dtu_audio_mapping()
 
-    Uses montage-independent referencing (`external_mastoid` or `fixed_full_scalp_car`)
-    computed *before* selecting `channels_16`, so slicing `DTU_6`, `DTU_8`, `DTU_14`, and
-    `DTU_16` from the output gives byte-identical shared channels without any CAR confound.
-    """
-    ch_names = trial["ch_names"]
-    fs_eeg = int(trial["fs_eeg"])
+    s_match = re.search(r"(\d+)", subject_file.stem)
+    subj_num = int(s_match.group(1)) if s_match else 0
+    subj_key = f"S{subj_num}"
+    subj_id = f"S{subj_num:02d}"
+
+    mat, ch_names, fs_eeg, raw_sig, trial_spans = _extract_raw_subject_struct(subject_file)
     ref_mode, ref_chs = resolve_dtu_reference(ch_names)
 
     eeg_prep = StatefulCausalEEGPreprocessor(
@@ -643,58 +322,65 @@ def process_dtu_trial_causal_64hz(
         selected_channels=channels_16,
         fs_in=fs_eeg,
         fs_out=64,
-        norm_mode=norm_mode,
+        norm_mode="expanding",
         ref_mode=ref_mode,
         ref_channels=ref_chs,
         notch_hz=notch_hz,
     )
-    aud_prep = StatefulCausalGammatonePreprocessor(n_streams=2)
 
-    eeg_raw = trial["eeg_raw_tc"]
-    wa = trial["wav_a_16k"]
-    wb = trial["wav_b_16k"]
+    step_eeg = max(64, int(round(chunk_sec * fs_eeg)))
+    trials_out: list[dict[str, Any]] = []
+    spans_iter = trial_spans[: int(max_trials)] if max_trials is not None else trial_spans
 
-    step_eeg = max(1, int(round(chunk_sec * fs_eeg)))
-    step_aud = max(1, int(round(chunk_sec * 16000)))
-    n_chunks = min(len(eeg_raw) // step_eeg, len(wa) // step_aud)
+    for t_idx, s0, s1 in spans_iter:
+        t_info = mapping.get(subj_key, {}).get(f"trial_{t_idx}", {})
+        fa_att = str(t_info.get("wavA", {}).get("filename", "")).lower()
+        fb_unatt = str(t_info.get("wavB", {}).get("filename", "")).lower()
+        if fa_att not in audio_bank or fb_unatt not in audio_bank:
+            continue
+        if (s1 - s0) < fs_eeg * 12:
+            continue
 
-    eeg_chunks: list[np.ndarray] = []
-    aud0_chunks: list[np.ndarray] = []
-    aud1_chunks: list[np.ndarray] = []
+        eeg_prep.reset()
+        seg_raw = np.nan_to_num(raw_sig[s0:s1], nan=0.0, posinf=0.0, neginf=0.0)
+        e_chunks: list[np.ndarray] = []
+        for p0 in range(0, len(seg_raw), step_eeg):
+            chunk = seg_raw[p0 : p0 + step_eeg]
+            if len(chunk) == 0:
+                continue
+            e64 = eeg_prep.process_chunk(chunk, emit_64hz=True)
+            if len(e64) > 0:
+                e64_ref, _, _ = eeg_prep.apply_causal_car(e64)
+                eeg_prep.normalizer.update(e64_ref)
+                e_chunks.append(eeg_prep.normalizer.normalize_window(e64_ref))
+        if not e_chunks:
+            continue
 
-    for c in range(n_chunks):
-        e_seg = eeg_raw[c * step_eeg : (c + 1) * step_eeg]
-        a_seg = np.stack(
-            [
-                wa[c * step_aud : (c + 1) * step_aud],
-                wb[c * step_aud : (c + 1) * step_aud],
-            ],
-            axis=0,
-        )
-        e64 = eeg_prep.process_chunk(e_seg, emit_64hz=True)
-        e64_ref, _, _ = eeg_prep.apply_causal_car(e64)
-        eeg_prep.normalizer.update(e64_ref)
-        e64_norm = eeg_prep.normalizer.normalize_window(e64_ref)
-        eeg_chunks.append(e64_norm)
+        eeg_64 = np.concatenate(e_chunks, axis=0).astype(np.float32)
+        env_att = audio_bank[fa_att]
+        env_unatt = audio_bank[fb_unatt]
+        n_min = min(len(eeg_64), len(env_att), len(env_unatt))
+        if n_min < 640:
+            continue
 
-        a64_list = aud_prep.process_synchronized_chunk(a_seg, emit_64hz=True)
-        aud0_chunks.append(a64_list[0])
-        aud1_chunks.append(a64_list[1])
+        # Balanced 50/50 deterministic slot assignment so target_idx in {0, 1} has zero class bias
+        flip = ((subj_num + t_idx) % 2) == 1
+        if flip:
+            slot0_key, slot1_key, target_idx = fb_unatt, fa_att, 1
+        else:
+            slot0_key, slot1_key, target_idx = fa_att, fb_unatt, 0
 
-    eeg_64 = np.concatenate(eeg_chunks, axis=0).astype(np.float32)  # (T64, 16)
-    aud_64 = np.stack(
-        [np.concatenate(aud0_chunks, axis=0), np.concatenate(aud1_chunks, axis=0)],
-        axis=0,
-    ).astype(np.float32)  # (2, T64, 8)
-    n_min = min(eeg_64.shape[0], aud_64.shape[1])
+        trials_out.append({
+            "subject_id": subj_id,
+            "trial_id": f"{subj_id}_T{t_idx:02d}",
+            "eeg_64": eeg_64[:n_min],
+            "slot0_key": slot0_key,
+            "slot1_key": slot1_key,
+            "n_samples_64": int(n_min),
+            "target_idx": int(target_idx),
+            "ref_mode": ref_mode,
+        })
 
-    return {
-        "subject_id": trial["subject_id"],
-        "trial_id": trial["trial_id"],
-        "eeg_64": eeg_64[:n_min],
-        "aud_64": aud_64[:, :n_min, :],
-        "target_idx": int(trial["target_idx"]),
-        "channels": list(channels_16),
-        "ref_mode": ref_mode,
-        "ref_channels": list(ref_chs),
-    }
+    del mat, raw_sig
+    gc.collect()
+    return trials_out

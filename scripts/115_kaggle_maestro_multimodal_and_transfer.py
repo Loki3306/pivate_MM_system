@@ -161,16 +161,16 @@ def run_smoke_gate() -> dict[str, Any]:
     return {"passed": True, "elapsed_sec": round(elapsed, 3)}
 
 
-def _discover_manifest(search_root: Path) -> Path | None:
+def _discover_oof_npz(search_root: Path) -> Path | None:
     if not search_root.exists():
         return None
-    for fp in search_root.rglob("split_manifest*.json"):
+    for fp in search_root.rglob("*oof_predictions*.npz"):
         return fp
     return None
 
 
 def build_or_load_maestro_10ch_cache(
-    manifest_path: Path,
+    oof_npz_path: Path,
     cache_path: Path,
     hf_cache_dir: Path,
     max_trials: int | None = None,
@@ -183,10 +183,27 @@ def build_or_load_maestro_10ch_cache(
 
     from huggingface_hub import snapshot_download
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    trials_meta = list(manifest.get("trials", []))
+    z = np.load(str(oof_npz_path), allow_pickle=True)
+    subjects = np.asarray(z["subjects"]).astype(int)
+    trial_ids = np.asarray(z["trial_ids"]).astype(int)
+    y_all = np.asarray(z["y_all"]).astype(int)
+
+    seen_pairs: set[tuple[int, int]] = set()
+    trials_meta: list[dict[str, Any]] = []
+    for s_num, t_num, tgt in zip(subjects.tolist(), trial_ids.tolist(), y_all.tolist()):
+        key = (int(s_num), int(t_num))
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        trials_meta.append({
+            "subject_id": f"S{int(s_num):02d}",
+            "trial_id": f"eval_{(int(t_num) % 100) + 1:03d}",
+            "target_speaker_idx": int(tgt),
+        })
     if max_trials is not None:
         trials_meta = trials_meta[: int(max_trials)]
+    if not trials_meta:
+        raise RuntimeError(f"No trials discovered in {oof_npz_path}")
 
     allow_pats = []
     for tm in trials_meta:
@@ -509,12 +526,12 @@ def main() -> int:
     if args.smoke_only:
         return 0
 
-    manifest_path = _discover_manifest(args.search_root)
-    if manifest_path is None:
-        raise FileNotFoundError(f"Could not find split_manifest*.json under {args.search_root}")
+    oof_npz_path = _discover_oof_npz(args.search_root)
+    if oof_npz_path is None:
+        raise FileNotFoundError(f"Could not find *oof_predictions*.npz under {args.search_root}")
 
     cache = build_or_load_maestro_10ch_cache(
-        manifest_path=manifest_path,
+        oof_npz_path=oof_npz_path,
         cache_path=args.out_dir / "cache" / "maestro_causal_64hz_10ch_mm.npz",
         hf_cache_dir=args.out_dir / "hf_maestro_raw",
         max_trials=args.max_trials,

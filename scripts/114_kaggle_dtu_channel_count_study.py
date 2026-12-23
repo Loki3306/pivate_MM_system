@@ -20,6 +20,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
+import gc
 import json
 from pathlib import Path
 import sys
@@ -173,21 +174,30 @@ def build_or_load_dtu_cache(
     if max_subjects is not None:
         mat_files = mat_files[: int(max_subjects)]
 
-    _log(f"Building strictly causal 64 Hz DTU cache from {len(mat_files)} subject files ...")
+    _log(f"Building strictly causal 64 Hz DTU cache from {len(mat_files)} subject files (memory-safe sequential) ...")
     t0 = time.perf_counter()
     all_trials: list[dict[str, Any]] = []
 
-    def _proc_subj(fp: Path) -> list[dict[str, Any]]:
+    for s_idx, fp in enumerate(mat_files, start=1):
+        ts_sub = time.perf_counter()
         raw_trials = load_dtu_subject_raw_trials(fp, audio_dir=audio_dir)
-        return [process_dtu_trial_causal_64hz(tr) for tr in raw_trials]
-
-    with ThreadPoolExecutor(max_workers=min(4, len(mat_files))) as ex:
-        futs = {ex.submit(_proc_subj, fp): fp for fp in mat_files}
-        for fut in as_completed(futs):
-            res = fut.result()
-            all_trials.extend(res)
-            if res:
-                _log(f"  Processed {res[0]['subject_id']}: {len(res)} trials (ref={res[0]['ref_mode']})")
+        n_tr = len(raw_trials)
+        sid = raw_trials[0]["subject_id"] if raw_trials else fp.stem
+        ref_m = None
+        for tr in raw_trials:
+            proc = process_dtu_trial_causal_64hz(tr)
+            ref_m = proc["ref_mode"]
+            all_trials.append({
+                "subject_id": proc["subject_id"],
+                "trial_id": proc["trial_id"],
+                "eeg_64": proc["eeg_64"],
+                "aud_64": proc["aud_64"],
+                "target_idx": proc["target_idx"],
+            })
+            tr.clear()
+        del raw_trials
+        gc.collect()
+        _log(f"  [{s_idx}/{len(mat_files)}] Processed {sid}: {n_tr} trials (ref={ref_m}) in {time.perf_counter() - ts_sub:.1f}s")
 
     all_trials.sort(key=lambda x: x["trial_id"])
     cache_path.parent.mkdir(parents=True, exist_ok=True)

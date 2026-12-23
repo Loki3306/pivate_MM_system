@@ -146,7 +146,7 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             f"ref={schema['ref_mode']}({schema['ref_channels']}) "
             f"missing={schema['missing_by_cfg']}"
         )
-        _log(f"DTU mat_top_keys={schema.get('mat_top_keys')} fw_hex64={schema.get('fw_hex64')} fw_parsed={schema.get('fw_parsed')}")
+        _log(f"DTU mat_top_keys={schema.get('mat_top_keys')} fw_size={schema.get('fw_size')} fw_parsed={schema.get('fw_parsed')}")
         _log(f"DTU eeg_other={schema.get('eeg_dir_other_files')} aud_other={schema.get('audio_dir_other_files')}")
         _log(f"DTU data_fields={schema.get('data_fields')} audio_dir={schema.get('audio_dir')} audio_samples={schema.get('audio_sample_files')}")
         for cfg_name, miss in schema["missing_by_cfg"].items():

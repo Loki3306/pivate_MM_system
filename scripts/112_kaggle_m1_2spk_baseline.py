@@ -836,11 +836,20 @@ def run_realtime_eval(
 
     if synthetic_smoke:
         torch.manual_seed(7)
-        ref_m = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
-        sel_m = DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8).eval()
-        base_td = s67._make_synthetic_raw_trial(duration_sec=13.0, target_idx=0, seed=7)
-        picked = [({"subject_str": "SYNTH", "trial_str": "SMOKE0", "fold": 0, "target_idx": 0}, ref_m, sel_m, base_td)]
-        sep_fns_by_dev: dict[str, Any] = {devices[0]: (lambda x: np.stack([0.65 * x, 0.35 * x], axis=0))}
+        picked = [
+            (
+                {"subject_str": "SYNTH", "trial_str": "SMOKE0", "fold": 0, "target_idx": 0},
+                s67._make_synthetic_raw_trial(duration_sec=13.0, target_idx=0, seed=7),
+            )
+        ]
+        fold_models_by_dev: dict[tuple[int, str], tuple[Any, Any]] = {
+            (0, d): (
+                RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").to(d).eval(),
+                DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8).eval(),
+            )
+            for d in devices
+        }
+        sep_fns_by_dev: dict[str, Any] = {d: (lambda x: np.stack([0.65 * x, 0.35 * x], axis=0)) for d in devices}
         data_label_prefix = "SYNTHETIC_SMOKE_2SPK"
     else:
         from huggingface_hub import snapshot_download
@@ -873,11 +882,6 @@ def run_realtime_eval(
                 token=tok,
             )
         )
-        fold_models: dict[int, tuple[Any, Any]] = {}
-        for tr in cand_trials:
-            fi = int(tr["fold"])
-            if fi not in fold_models:
-                fold_models[fi] = s68._load_fold_models(fold=fi, h1b_ckpt_dir=h1b_dir, selector_ckpt_dir=selector_dir)
 
         # Stage 4A: Load & align raw MAESTRO Parquet/FLAC trials concurrently across all CPU cores
         def _load_one_cand(tr: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -900,14 +904,19 @@ def run_realtime_eval(
         for item in loaded_cands:
             if item is None:
                 continue
-            tr, base_td = item
-            ref_m, sel_m = fold_models[int(tr["fold"])]
-            picked.append((tr, ref_m, sel_m, base_td))
+            picked.append(item)
             if len(picked) >= int(n_trials):
                 break
 
         if not picked:
             raise RuntimeError("Zero valid outer_test_20 trials loaded from MAESTRO HF download!")
+
+        # Pre-load dedicated (RefCAADModel, selector) pair per (fold, device) so dual GPUs never mutate a shared model
+        fold_models_by_dev = {}
+        for fi in sorted({int(tr["fold"]) for tr, _ in picked}):
+            for d in devices:
+                ref_m, sel_m = s68._load_fold_models(fold=fi, h1b_ckpt_dir=h1b_dir, selector_ckpt_dir=selector_dir)
+                fold_models_by_dev[(fi, d)] = (ref_m.to(d).eval(), sel_m.eval())
 
         _log(f"Loading SpeechBrain '{DEFAULT_SEPFORMER_ID}' onto {devices} in parallel ...")
         # Download once to sep_cache_dir before parallel GPU instantiation
@@ -937,7 +946,8 @@ def run_realtime_eval(
         sep_slots = [(d, None) for d in devices]
 
         def _run_sep_trial(ti: int, dev_str: str, _st: Any) -> None:
-            tr, ref_m, sel_m, base_td = picked[ti]
+            tr, base_td = picked[ti]
+            ref_m, sel_m = fold_models_by_dev[(int(tr["fold"]), dev_str)]
             tid = f"{tr['subject_str']}_{tr['trial_str']}"
             td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
             rec = s80._RecordSepFn(sep_fns_by_dev[dev_str])
@@ -981,7 +991,8 @@ def run_realtime_eval(
         ]
 
         def _run_nogaze_trial(ti: int, dev_str: str, st_obj: Any) -> None:
-            tr, ref_m, sel_m, base_td = picked[ti]
+            tr, base_td = picked[ti]
+            ref_m, sel_m = fold_models_by_dev[(int(tr["fold"]), dev_str)]
             tid = f"{tr['subject_str']}_{tr['trial_str']}"
             td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=True)
             sep = CausalOverlapNeuralSeparator(s80._ReplaySepFn(recorded_steps[ti]), sep_cfg)
@@ -1029,7 +1040,7 @@ def run_realtime_eval(
     lat_aud_dsp_all: dict[str, list[float]] = {"eeg_gaze_imu": [], "eeg_imu_only": []}
     lat_gi_dsp_all: dict[str, list[float]] = {"eeg_gaze_imu": [], "eeg_imu_only": []}
 
-    for ti, (tr, _ref_m, _sel_m, base_td) in enumerate(picked):
+    for ti, (tr, base_td) in enumerate(picked):
         tid = f"{tr['subject_str']}_{tr['trial_str']}"
         for gaze_mode, res, hop_events, wall_s in (
             ("eeg_gaze_imu", res_gaze[ti], hops_gaze[ti], wall_gaze[ti]),

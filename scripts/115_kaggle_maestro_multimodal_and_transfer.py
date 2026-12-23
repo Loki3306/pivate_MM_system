@@ -47,6 +47,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.data.imu_sequence_builder import FAST_CHANNELS, GYRO_SCALE_DPS
 from src.deployment.causal_dsp import StatefulCausalEEGPreprocessor, StatefulCausalGammatonePreprocessor
 from src.deployment.imu_streaming_preprocessor import StatefulCausalIMUPreprocessor
 from src.deployment.raw_realtime_pipeline import CausalZOHGazeTracker
@@ -65,6 +66,7 @@ MONTAGE_INDICES: dict[str, list[int]] = {
     name: [MAESTRO_10_IDX[ch] for ch in chs] for name, chs in MAESTRO_MONTAGES.items()
 }
 MAESTRO_AZIMUTHS_DEG: tuple[float, ...] = (-67.5, -22.5, 22.5, 67.5)
+_FAST_IDX: dict[str, int] = {c: i for i, c in enumerate(FAST_CHANNELS)}
 
 
 def _log(msg: str) -> None:
@@ -113,7 +115,8 @@ def run_smoke_gate() -> dict[str, Any]:
     t_c, a_c, g_c = t_imu[fin], acc[fin], gyro[fin]
     ord_i = np.argsort(t_c, kind="mergesort")
     imu_prep.push_cleaned_samples(t_c[ord_i], a_c[ord_i], g_c[ord_i])
-    slow, fast, _, _, _ = imu_prep.read_window(16, window_len=16)
+    imu_res = imu_prep.read_window(16, window_len=16)
+    slow, fast = imu_res["slow_v2"], imu_res["fast_v2"]
     assert np.all(np.isfinite(slow)) and np.all(np.isfinite(fast)), "IMU NaN poisoned output!"
 
     gaze_tr = CausalZOHGazeTracker(max_hold_sec=0.5, lp_hz=10.0)
@@ -143,7 +146,7 @@ def run_smoke_gate() -> dict[str, Any]:
     for name, chs in MAESTRO_MONTAGES.items():
         m = RefCAADModel(
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
-            direction="causal", norm_mode="step_layer", adversary=False,
+            direction="past", norm_mode="step_layer", adversary=False,
             n_classes=2, use_onset_audio=True, use_multilag=True, use_bilateral=True,
         ).eval()
         with torch.no_grad():
@@ -265,7 +268,10 @@ def build_or_load_maestro_10ch_cache(
         a64_all = np.stack([np.concatenate(a0_chunks), np.concatenate(a1_chunks)], axis=0).astype(np.float32)
         n_min = min(e64_all.shape[0], a64_all.shape[1])
         gw, gvw = gaze_tr.read_window(n_min, window_len=n_min)
-        _, _, ig, _, iv = imu_prep.read_window(n_min, window_len=n_min)
+        imu_res = imu_prep.read_window(n_min, window_len=n_min)
+        gy_dps = imu_res["fast_v2"][:, _FAST_IDX["gy"]] * float(GYRO_SCALE_DPS)
+        ig = np.stack([np.zeros_like(gy_dps), np.deg2rad(gy_dps), np.zeros_like(gy_dps)], axis=1).astype(np.float32)
+        iv = imu_res["slow_v2"][:, 7].astype(np.float32)
 
         # Deterministic flip so y in {0, 1} is balanced across trials
         flip = (hash(trial_id) % 2) == 1
@@ -391,7 +397,7 @@ def _train_fold_maestro(
         D_eeg=16,
         D_common=16,
         layers=5,
-        direction="causal",
+        direction="past",
         dropout=0.1,
         adversary=False,
         n_classes=2,

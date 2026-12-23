@@ -102,7 +102,7 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
         m = RefCAADModel(
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
             direction="past", norm_mode="step_layer", adversary=False,
-            n_classes=2, use_onset_audio=True, use_multilag=True, use_bilateral=True,
+            n_classes=2, use_onset_audio=False, use_multilag=True, use_bilateral=True,
             audio_n_bands=8,
         ).eval()
         e1 = torch.randn(1, 640, len(chs), dtype=torch.float32)
@@ -270,7 +270,7 @@ def _train_eval_fold(
         adversary=False,
         n_classes=2,
         norm_mode="step_layer",
-        use_onset_audio=True,
+        use_onset_audio=False,
         use_multilag=True,
         use_bilateral=True,
         audio_n_bands=8,

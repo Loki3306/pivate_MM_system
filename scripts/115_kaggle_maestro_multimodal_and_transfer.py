@@ -147,7 +147,7 @@ def run_smoke_gate() -> dict[str, Any]:
         m = RefCAADModel(
             n_eeg_ch=len(chs), D_eeg=16, D_common=16, layers=5,
             direction="past", norm_mode="step_layer", adversary=False,
-            n_classes=2, use_onset_audio=True, use_multilag=True, use_bilateral=True,
+            n_classes=2, use_onset_audio=False, use_multilag=True, use_bilateral=True,
             audio_n_bands=8,
         ).eval()
         with torch.no_grad():
@@ -402,7 +402,7 @@ def _train_fold_maestro(
         adversary=False,
         n_classes=2,
         norm_mode="step_layer",
-        use_onset_audio=True,
+        use_onset_audio=False,
         use_multilag=True,
         use_bilateral=True,
         audio_n_bands=8,

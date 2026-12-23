@@ -195,10 +195,30 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
         summary["mat_none_info"] = f"{type(none_obj).__name__}:{str(none_obj)[:150]}" if none_obj is not None else None
         fw = mat.get("__function_workspace__", None)
         if fw is not None:
+            import io
+            import struct
+            from scipy.io.matlab._mio5 import MatFile5Reader
+
             raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
-            strs = [m.decode("ascii", errors="ignore") for m in re.findall(rb"[A-Za-z0-9_.\-]{4,}", raw_bytes)]
+            # __function_workspace__ starts with 8-byte padding/tag before miMATRIX blocks
+            parsed_objs = []
+            for start_off in (0, 8):
+                try:
+                    hdr = b"MATLAB 5.0 MAT-file, Platform: GLNXA64, Created on: 2020".ljust(124, b" ") + b"\x00\x01IM"
+                    rdr = MatFile5Reader(io.BytesIO(hdr + raw_bytes[start_off:]), struct_as_record=False, squeeze_me=True)
+                    while rdr.mat_stream.tell() < len(hdr) + len(raw_bytes) - start_off - 8:
+                        try:
+                            el, _ = rdr.read_var_header()
+                            arr = rdr.read_var_array(el)
+                            parsed_objs.append((el.name, type(arr).__name__, np.asarray(arr).shape if hasattr(arr, "__len__") else None, str(arr)[:120]))
+                        except Exception:
+                            break
+                    if parsed_objs:
+                        break
+                except Exception:
+                    pass
             summary["fw_size"] = len(raw_bytes)
-            summary["fw_strs"] = strs[:40]
+            summary["fw_parsed"] = parsed_objs[:12]
         data_obj = mat.get("data", mat.get("preproc", None))
         if data_obj is not None:
             ch_names = _extract_chan_names_from_mat_obj(data_obj)

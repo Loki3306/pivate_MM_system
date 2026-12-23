@@ -66,22 +66,14 @@ def discover_dtu_paths(search_root: Path = Path("/kaggle/input")) -> dict[str, P
     if not search_root.exists():
         return {"eeg_dir": None, "audio_dir": None}
 
-    for p in sorted(search_root.iterdir()):
+    for p in sorted(search_root.rglob("*")):
+        if not p.is_dir():
+            continue
         nl = p.name.lower()
-        if "dtu" in nl and "eeg" in nl:
+        if eeg_dir is None and ("dtu" in nl and "eeg" in nl):
             eeg_dir = p
-        elif nl in ("eeg_audio", "dtu_audio") or ("dtu" in nl and "aud" in nl):
+        elif aud_dir is None and (nl in ("eeg_audio", "eeg-audio", "dtu_audio", "dtu-audio") or ("dtu" in nl and "aud" in nl)):
             aud_dir = p
-
-    if eeg_dir is None or aud_dir is None:
-        for p in sorted(search_root.rglob("*")):
-            if not p.is_dir():
-                continue
-            nl = p.name.lower()
-            if eeg_dir is None and ("dtu" in nl and "eeg" in nl):
-                eeg_dir = p
-            elif aud_dir is None and (nl == "eeg_audio" or ("dtu" in nl and "aud" in nl)):
-                aud_dir = p
 
     return {"eeg_dir": eeg_dir, "audio_dir": aud_dir}
 
@@ -196,6 +188,15 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
         fp = mat_files[0]
         summary["sample_file"] = fp.name
         mat = _load_mat_any(fp)
+        summary["mat_top_keys"] = [k for k in mat.keys() if not k.startswith("__")]
+        exp = mat.get("expinfo", None)
+        if exp is not None:
+            exp_fnames = list(getattr(exp, "_fieldnames", []))
+            summary["expinfo_fields"] = exp_fnames
+            if exp_fnames:
+                summary["expinfo_preview"] = {k: str(getattr(exp, k))[:100] for k in exp_fnames[:8]}
+            else:
+                summary["expinfo_preview"] = str(exp)[:200]
         data_obj = mat.get("data", mat.get("preproc", None))
         if data_obj is not None:
             ch_names = _extract_chan_names_from_mat_obj(data_obj)

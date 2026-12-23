@@ -146,8 +146,8 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
             f"ref={schema['ref_mode']}({schema['ref_channels']}) "
             f"missing={schema['missing_by_cfg']}"
         )
-        _log(f"DTU data_fields={schema.get('data_fields')} n_events={schema.get('n_events')} audio_samples={schema.get('audio_sample_files')}")
-        _log(f"DTU event_samples={schema.get('event_samples')}")
+        _log(f"DTU mat_top_keys={schema.get('mat_top_keys')} expinfo_fields={schema.get('expinfo_fields')} expinfo_preview={schema.get('expinfo_preview')}")
+        _log(f"DTU data_fields={schema.get('data_fields')} audio_dir={schema.get('audio_dir')} audio_samples={schema.get('audio_sample_files')}")
         for cfg_name, miss in schema["missing_by_cfg"].items():
             if miss:
                 raise RuntimeError(f"DTU missing required channels for {cfg_name}: {miss}")

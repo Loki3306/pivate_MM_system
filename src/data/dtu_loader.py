@@ -265,6 +265,92 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
     return summary
 
 
+def _extract_expinfo_rows(mat: dict[str, Any], n_trials_expected: int) -> list[dict[str, Any]]:
+    """Extract per-trial metadata rows from `expinfo` (plain struct or MCOS `table` in `__function_workspace__`)."""
+    import io
+
+    # Case 1: Plain struct / dict if present directly
+    exp = mat.get("expinfo", None)
+    if exp is not None and hasattr(exp, "_fieldnames"):
+        fnames = list(exp._fieldnames)
+        cols = {k: np.asarray(getattr(exp, k)).reshape(-1) for k in fnames}
+        if cols and len(next(iter(cols.values()))) == n_trials_expected:
+            return [{k: cols[k][i] for k in fnames} for i in range(n_trials_expected)]
+
+    # Case 2: MATLAB MCOS `table` inside `__function_workspace__`
+    fw = mat.get("__function_workspace__", None)
+    if fw is None:
+        return []
+    raw_bytes = np.asarray(fw, dtype=np.uint8).tobytes()
+    if len(raw_bytes) < 16:
+        return []
+
+    hdr = b"MATLAB 5.0 MAT-file".ljust(124, b" ") + raw_bytes[:4]
+    fw_mat = sio.loadmat(io.BytesIO(hdr + raw_bytes[8:]), squeeze_me=False, struct_as_record=False)
+
+    # Walk decoded workspace objects to find (1) column data arrays of length `n_trials_expected`
+    # and (2) varnames string list of matching length.
+    col_lists: list[list[np.ndarray]] = []
+    varname_lists: list[list[str]] = []
+
+    def _walk(obj: Any, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(obj, np.ndarray) and obj.dtype == object:
+            flat = list(obj.flat)
+            # Check if this is a list of strings (candidate varnames)
+            if 3 <= len(flat) <= 30 and all(isinstance(x, np.ndarray) and x.dtype.kind in ("U", "S") for x in flat):
+                strs = [_unwrap_mat_str(x) for x in flat]
+                if any("wav" in s.lower() or "attend" in s.lower() or "speak" in s.lower() for s in strs):
+                    varname_lists.append(strs)
+            # Check if this is a list of columns each having `n_trials_expected` elements
+            if 3 <= len(flat) <= 30:
+                cols_cand: list[np.ndarray] = []
+                ok = True
+                for c in flat:
+                    if isinstance(c, np.ndarray) and c.size == n_trials_expected:
+                        cols_cand.append(c.reshape(-1))
+                    else:
+                        ok = False
+                        break
+                if ok and cols_cand:
+                    col_lists.append(cols_cand)
+            for x in flat:
+                _walk(x, depth + 1)
+        elif hasattr(obj, "_fieldnames"):
+            for fn in obj._fieldnames:
+                _walk(getattr(obj, fn), depth + 1)
+
+    for k, v in fw_mat.items():
+        if not str(k).startswith("__"):
+            _walk(v)
+
+    if not col_lists:
+        return []
+    cols_arr = col_lists[0]
+    vnames = None
+    for vn in varname_lists:
+        if len(vn) == len(cols_arr):
+            vnames = vn
+            break
+    if vnames is None:
+        vnames = [f"col_{i}" for i in range(len(cols_arr))]
+
+    rows: list[dict[str, Any]] = []
+    for r in range(n_trials_expected):
+        row: dict[str, Any] = {}
+        for c_idx, cname in enumerate(vnames):
+            val = cols_arr[c_idx][r]
+            if isinstance(val, np.ndarray):
+                if val.dtype.kind in ("U", "S"):
+                    val = _unwrap_mat_str(val)
+                elif val.size == 1:
+                    val = val.flat[0]
+            row[cname] = val
+        rows.append(row)
+    return rows
+
+
 def _read_wav_16k(path: Path, target_samples: int | None = None) -> np.ndarray:
     wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
     if wav.ndim > 1:
@@ -315,6 +401,77 @@ def load_dtu_subject_raw_trials(
     eeg_field = getattr(data_obj, "eeg", None)
     if eeg_field is None:
         raise KeyError(f"No 'eeg' field in {subject_file}")
+
+    # Continuous DTU recording `(N_total, C)` with `data.event.eeg.sample` pairs + `expinfo` table
+    eeg_arr_full = np.asarray(eeg_field)
+    if eeg_arr_full.ndim == 2 and eeg_arr_full.dtype != object and eeg_arr_full.shape[0] > 100000:
+        if eeg_arr_full.shape[0] == len(ch_names) and eeg_arr_full.shape[1] != len(ch_names):
+            eeg_arr_full = eeg_arr_full.T
+        ev = getattr(data_obj, "event", None)
+        if ev is None or not hasattr(ev, "eeg"):
+            raise KeyError(f"Continuous EEG in {subject_file} missing data.event.eeg")
+        ev_item = np.asarray(ev.eeg).reshape(-1)[0]
+        samples = np.asarray(ev_item.sample, dtype=np.int64).reshape(-1)
+        if len(samples) % 2 != 0:
+            raise ValueError(f"Expected even number of start/end event samples, got {len(samples)} in {subject_file}")
+        n_raw_trials = len(samples) // 2
+        exp_rows = _extract_expinfo_rows(mat, n_trials_expected=n_raw_trials)
+        if len(exp_rows) != n_raw_trials:
+            raise ValueError(
+                f"Failed to extract expinfo table ({len(exp_rows)} rows vs {n_raw_trials} trial intervals) in {subject_file}"
+            )
+
+        trials: list[dict[str, Any]] = []
+        for t_idx in range(n_raw_trials):
+            s0 = max(0, int(samples[2 * t_idx]) - 1)
+            s1 = min(int(eeg_arr_full.shape[0]), int(samples[2 * t_idx + 1]))
+            if s1 <= s0 + fs_eeg * 10:
+                continue
+            row = exp_rows[t_idx]
+            # Normalize keys case-insensitively
+            rmap = {str(k).lower(): v for k, v in row.items()}
+            # Identify wav files & check 2-speaker competing speech (skip dss.wav noise trials)
+            wav_m = str(rmap.get("wavfile_male", rmap.get("wav_male", ""))).strip()
+            wav_f = str(rmap.get("wavfile_female", rmap.get("wav_female", ""))).strip()
+            if not wav_m or not wav_f:
+                wav_candidates = [str(v).strip() for v in row.values() if isinstance(v, str) and v.lower().endswith(".wav")]
+                if len(wav_candidates) >= 2:
+                    wav_m, wav_f = wav_candidates[0], wav_candidates[1]
+            if "dss.wav" in (wav_m.lower(), wav_f.lower()):
+                continue
+            n_spk = rmap.get("n_speakers", rmap.get("nspeakers", 2))
+            if int(n_spk) != 2:
+                continue
+
+            att_mf = rmap.get("attend_mf", rmap.get("attend_lr", None))
+            if att_mf is None:
+                raise KeyError(f"Missing attend_mf/attend_lr in expinfo row keys={list(row.keys())}")
+            lbl = int(att_mf) - 1 if int(att_mf) in (1, 2) else int(att_mf)
+            if lbl not in (0, 1):
+                continue
+
+            pa = aud_map.get(wav_m.lower()) or aud_map.get(Path(wav_m).stem.lower())
+            pb = aud_map.get(wav_f.lower()) or aud_map.get(Path(wav_f).stem.lower())
+            if pa is None or pb is None:
+                raise FileNotFoundError(f"Audio files not found in {audio_dir} for trial {t_idx}: ({wav_m}, {wav_f})")
+
+            seg = np.nan_to_num(eeg_arr_full[s0:s1].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            n_aud_16k = int(round((float(seg.shape[0]) / float(fs_eeg)) * 16000.0))
+            wa = _read_wav_16k(pa, target_samples=n_aud_16k)
+            wb = _read_wav_16k(pb, target_samples=n_aud_16k)
+            trials.append({
+                "subject_id": subj_id,
+                "trial_id": f"{subj_id}_T{len(trials):02d}",
+                "trial_idx": int(t_idx),
+                "eeg_raw_tc": seg,
+                "ch_names": ch_names,
+                "fs_eeg": fs_eeg,
+                "wav_a_16k": wa,
+                "wav_b_16k": wb,
+                "target_idx": lbl,
+            })
+        return trials
+
     eeg_list = list(eeg_field) if isinstance(eeg_field, (list, tuple, np.ndarray)) and np.asarray(eeg_field, dtype=object).dtype == object else [eeg_field]
 
     wav_a_field = getattr(data_obj, "wavA", None)

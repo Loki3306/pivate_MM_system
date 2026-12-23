@@ -200,7 +200,7 @@ def build_or_load_maestro_10ch_cache(
         ])
     hf_root = Path(
         snapshot_download(
-            repo_id="JHU-LCAP/MAESTRO",
+            repo_id="aspire-osu/maestro-eeg-dataset",
             repo_type="dataset",
             allow_patterns=allow_pats,
             local_dir=str(hf_cache_dir),

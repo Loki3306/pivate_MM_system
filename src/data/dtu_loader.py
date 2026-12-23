@@ -209,6 +209,25 @@ def inspect_dtu_dataset(eeg_dir: Path, audio_dir: Path | None = None) -> dict[st
             summary["fs_eeg"] = fs_eeg
             summary["ch_names"] = ch_names
             summary["n_channels"] = len(ch_names)
+            eeg_raw = getattr(data_obj, "eeg", None)
+            summary["eeg_type"] = type(eeg_raw).__name__
+            summary["eeg_shape"] = list(np.asarray(eeg_raw).shape) if eeg_raw is not None and not isinstance(eeg_raw, list) else f"list({len(eeg_raw)})"
+            summary["data_fields"] = [k for k in dir(data_obj) if not k.startswith("_")]
+            ev = getattr(data_obj, "event", None)
+            if ev is not None and hasattr(ev, "eeg"):
+                ev_arr = np.asarray(ev.eeg).reshape(-1)
+                summary["n_events"] = int(len(ev_arr))
+                ev_samples = []
+                for it in ev_arr[:3]:
+                    val = getattr(it, "value", None)
+                    v_dict = {k: getattr(val, k) for k in dir(val) if not k.startswith("_")} if val is not None else {}
+                    ev_samples.append({
+                        "sample": getattr(it, "sample", None),
+                        "duration": getattr(it, "duration", None),
+                        "value": {k: str(v)[:60] for k, v in v_dict.items()},
+                    })
+                summary["event_samples"] = ev_samples
+            summary["audio_sample_files"] = [fp.name for fp in sorted(set(aud_map.values()))[:6]]
             if ch_names:
                 ref_mode, ref_chs = resolve_dtu_reference(ch_names)
                 summary["ref_mode"] = ref_mode

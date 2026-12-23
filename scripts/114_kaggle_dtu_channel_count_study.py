@@ -142,9 +142,12 @@ def run_smoke_gate(search_root: Path) -> dict[str, Any]:
         schema = inspect_dtu_dataset(dtu_paths["eeg_dir"], dtu_paths["audio_dir"])
         _log(
             f"DTU schema: file={schema['sample_file']} fs={schema['fs_eeg']}Hz "
-            f"n_ch={schema['n_channels']} ref={schema['ref_mode']}({schema['ref_channels']}) "
+            f"n_ch={schema['n_channels']} eeg_shape={schema.get('eeg_shape')} "
+            f"ref={schema['ref_mode']}({schema['ref_channels']}) "
             f"missing={schema['missing_by_cfg']}"
         )
+        _log(f"DTU data_fields={schema.get('data_fields')} n_events={schema.get('n_events')} audio_samples={schema.get('audio_sample_files')}")
+        _log(f"DTU event_samples={schema.get('event_samples')}")
         for cfg_name, miss in schema["missing_by_cfg"].items():
             if miss:
                 raise RuntimeError(f"DTU missing required channels for {cfg_name}: {miss}")

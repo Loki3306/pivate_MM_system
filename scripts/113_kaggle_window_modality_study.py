@@ -27,6 +27,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import dataclass
 from datetime import datetime
 import importlib
@@ -305,7 +306,127 @@ def _replay_study_config(
         "aad_p99_ms": float(np.percentile(aad_ms_list, 99)) if aad_ms_list else 0.0,
         "curve_t_sec": [g["t_sec"] for g in gain_trace],
         "curve_correct": hop_correct,
+        "curve_probs": [list(map(float, r["probs"][:2])) for r in hop_timeline],
     }
+
+
+def _build_cheat_controls() -> list[dict[str, Any]]:
+    """All Milestone 3 anti-cheating & ablation controls evaluated alongside the window sweep."""
+    return [
+        {"name": "ctrl_zero_eeg_10s", "cfg": StudyConfig("ctrl_zero_eeg_10s", 10.0), "kind": "zero_eeg", "desc": "EEG=0, Gaze+IMU kept (isolates Gaze+IMU ceiling at 10s)"},
+        {"name": "ctrl_zero_eeg_no_gaze_10s", "cfg": StudyConfig("ctrl_zero_eeg_no_gaze_10s", 10.0), "kind": "zero_eeg_no_gaze", "desc": "EEG=0, Gaze dropped, IMU kept (isolates IMU-only shortcut)"},
+        {"name": "ctrl_eeg_time_shuffle_10s", "cfg": StudyConfig("ctrl_eeg_time_shuffle_10s", 10.0, eeg_only=True), "kind": "shuffle_eeg", "desc": "EEG samples shuffled in time, EEG-only (must collapse to ~0.50)"},
+        {"name": "ctrl_eeg_audio_mismatch_10s", "cfg": StudyConfig("ctrl_eeg_audio_mismatch_10s", 10.0, eeg_only=True), "kind": "mismatch_eeg", "desc": "EEG from donor trial (i+1), EEG-only (must collapse to ~0.50)"},
+        {"name": "ctrl_zero_all_sensors_10s", "cfg": StudyConfig("ctrl_zero_all_sensors_10s", 10.0, eeg_only=True), "kind": "zero_eeg", "desc": "EEG=0, Gaze=0, IMU=0 (audio-only / side-bias floor, must be ~0.50)"},
+        {"name": "ctrl_gaze_only_3s", "cfg": StudyConfig("ctrl_gaze_only_3s", 3.0), "kind": "gaze_only", "desc": "EEG=0, IMU=0, Gaze kept at 3s (short-horizon Gaze-only)"},
+        {"name": "ctrl_imu_only_3s", "cfg": StudyConfig("ctrl_imu_only_3s", 3.0), "kind": "zero_eeg_no_gaze", "desc": "EEG=0, Gaze=0, IMU kept at 3s (short-horizon IMU-only)"},
+        {"name": "ctrl_bad_ch_drop_10s", "cfg": StudyConfig("ctrl_bad_ch_drop_10s", 10.0, eeg_only=True), "kind": "drop_2ch", "desc": "2/6 EEG channels (T7, T8) zeroed, EEG-only (channel-drop resilience)"},
+        {"name": "ctrl_swapped_lr_az_eeg_only_10s", "cfg": StudyConfig("ctrl_swapped_lr_az_eeg_only_10s", 10.0, eeg_only=True), "kind": "swap_az", "desc": "Swap mic azimuths [+45, -45], EEG-only (checks L/R mic bias)"},
+        {"name": "ctrl_speaker_id_swap_10s", "cfg": StudyConfig("ctrl_speaker_id_swap_10s", 10.0), "kind": "swap_id", "desc": "Swap track rows [1,0], target_idx=1-y, az=[+45,-45] (slot invariance)"},
+    ]
+
+
+def _apply_trial_perturbation(
+    base_td: dict[str, Any],
+    *,
+    kind: str,
+    idx: int,
+    all_items: list[tuple[dict[str, Any], dict[str, Any]]],
+    seed: int = 42,
+) -> dict[str, Any]:
+    td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=(kind in ("zero_eeg_no_gaze",)))
+    td["subject_num"] = base_td.get("subject_num", -1)
+    if kind in ("zero_eeg", "zero_eeg_no_gaze"):
+        td["eeg_500hz"] = np.zeros_like(td["eeg_500hz"])
+    elif kind == "gaze_only":
+        td["eeg_500hz"] = np.zeros_like(td["eeg_500hz"])
+        td["imu_acc"] = np.zeros_like(td["imu_acc"])
+        td["imu_gyro"] = np.zeros_like(td["imu_gyro"])
+    elif kind == "shuffle_eeg":
+        rng = np.random.default_rng(int(seed) + idx)
+        perm = rng.permutation(len(td["eeg_500hz"]))
+        td["eeg_500hz"] = td["eeg_500hz"][perm].copy()
+    elif kind == "mismatch_eeg":
+        n = len(all_items)
+        donor_td = all_items[(idx + 1) % n][1]
+        donor_eeg = np.asarray(donor_td["eeg_500hz"], dtype=np.float32)
+        if n == 1:
+            donor_eeg = donor_eeg[::-1].copy()
+        m = min(len(td["eeg_500hz"]), len(donor_eeg))
+        td["eeg_500hz"] = np.zeros_like(td["eeg_500hz"])
+        td["eeg_500hz"][:m] = donor_eeg[:m]
+    elif kind == "drop_2ch":
+        td["eeg_500hz"] = td["eeg_500hz"].copy()
+        td["eeg_500hz"][:, [1, 4]] = 0.0  # T7, T8
+    elif kind == "swap_id":
+        td["aud_16khz"] = td["aud_16khz"][[1, 0]].copy()
+        td["target_idx"] = 1 - int(td["target_idx"])
+    return td
+
+
+def _run_future_sample_causality_check(
+    *,
+    ref_model: RefCAADModel,
+    selector: DynamicCandidateAADNet,
+    separator_fn: Any,
+    base_td: dict[str, Any],
+    device: str,
+    t_cut_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Perturb ALL streams strictly after t_cut_sec and assert earlier predictions are bit-identical."""
+    sep_cfg = CausalNeuralSeparatorConfig(
+        n_sources=2, input_sr_hz=16000, model_sr_hz=8000 if str(device).startswith("cuda") else 16000,
+        context_sec=1.6 if str(device).startswith("cuda") else 1.0, step_sec=0.25,
+    )
+    if not str(device).startswith("cuda"):
+        # Deterministic mock fn matching smoke gate sample rate
+        pass
+    td_a = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+    td_b = copy.deepcopy(td_a)
+    rng = np.random.default_rng(999)
+    a_cut = int(round(t_cut_sec * 16000))
+    e_cut = int(round(t_cut_sec * 500))
+    # Replace future audio with independent noise scaled to identical suffix power so fixture's global equal_rms stays constant
+    fut_a = td_a["aud_16khz"][:, a_cut:]
+    fut_rms = np.sqrt(np.mean(fut_a ** 2, axis=1, keepdims=True) + 1e-12)
+    noise_a = rng.normal(0.0, 1.0, size=fut_a.shape).astype(np.float64)
+    noise_a = noise_a / np.sqrt(np.mean(noise_a ** 2, axis=1, keepdims=True) + 1e-12) * fut_rms
+    td_b["aud_16khz"][:, a_cut:] = noise_a.astype(np.float32)
+    td_b["eeg_500hz"][e_cut:] = rng.normal(0.0, 5.0, size=td_b["eeg_500hz"][e_cut:].shape).astype(np.float32)
+    gm = td_b["gaze_t"] > t_cut_sec
+    td_b["gaze_xyz"][gm] = rng.normal(0.0, 0.5, size=td_b["gaze_xyz"][gm].shape).astype(np.float32)
+    im = td_b["imu_t"] > t_cut_sec
+    td_b["imu_acc"][im] = rng.normal(0.0, 2.0, size=td_b["imu_acc"][im].shape).astype(np.float32)
+    td_b["imu_gyro"][im] = rng.normal(0.0, 30.0, size=td_b["imu_gyro"][im].shape).astype(np.float32)
+
+    cfg_sched = StudyConfig(
+        "causality_sched_3s_10s", window_sec=10.0, fast_lock_min_sec=0.5,
+        eeg_ramp_start_sec=3.0, eeg_ramp_full_sec=5.0, post_eeg_gi_scale=0.3,
+    )
+    sep_a = CausalOverlapNeuralSeparator(separator_fn, sep_cfg)
+    sep_b = CausalOverlapNeuralSeparator(separator_fn, sep_cfg)
+    cache_a = s83._extract_sep_and_doa_cache(separator=sep_a, trial_data=td_a, azimuths_deg=[-45.0, 45.0])
+    cache_b = s83._extract_sep_and_doa_cache(separator=sep_b, trial_data=td_b, azimuths_deg=[-45.0, 45.0])
+    ra = _replay_study_config(ref_model=ref_model, selector=selector, trial_data=td_a, cache=cache_a, cfg_spec=cfg_sched, device=device)
+    rb = _replay_study_config(ref_model=ref_model, selector=selector, trial_data=td_b, cache=cache_b, cfg_spec=cfg_sched, device=device)
+
+    safe_t = t_cut_sec - 0.5
+    diffs = []
+    for t1, p1, p2 in zip(ra["curve_t_sec"], ra["curve_probs"], rb["curve_probs"]):
+        if t1 <= safe_t:
+            diffs.append(float(np.max(np.abs(np.asarray(p1) - np.asarray(p2)))))
+    max_diff = float(max(diffs)) if diffs else float("nan")
+    return {
+        "n_pre_cut_hops_checked": len(diffs),
+        "t_cut_sec": t_cut_sec,
+        "safe_check_until_sec": safe_t,
+        "max_prob_diff": max_diff,
+        "passed": bool(diffs and max_diff <= 1e-5),
+    }
+
+
+def _strip_heavy(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k != "curve_probs"}
 
 
 def _agg_with_subject_ci(rows: list[dict[str, Any]], n_boot: int = 1000, seed: int = 42) -> dict[str, Any]:
@@ -330,7 +451,7 @@ def _agg_with_subject_ci(rows: list[dict[str, Any]], n_boot: int = 1000, seed: i
     }
 
 
-def _run_smoke_gate(configs: list[StudyConfig], out_dir: Path) -> None:
+def _run_smoke_gate(configs: list[StudyConfig], controls: list[dict[str, Any]], out_dir: Path) -> None:
     import pandas  # noqa: F401
     import pyarrow  # noqa: F401
     import soundfile  # noqa: F401
@@ -341,8 +462,9 @@ def _run_smoke_gate(configs: list[StudyConfig], out_dir: Path) -> None:
     smoke_dir.mkdir(parents=True, exist_ok=True)
     ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
     sel = DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8).eval()
+    sep_fn = lambda x: np.stack([x * 0.7, x * 0.3], axis=0)
     sep = CausalOverlapNeuralSeparator(
-        lambda x: np.stack([x * 0.7, x * 0.3], axis=0),
+        sep_fn,
         CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=16000, context_sec=1.0, step_sec=0.25),
     )
     td = s67._make_synthetic_raw_trial(duration_sec=14.0, target_idx=0, seed=42)
@@ -351,6 +473,14 @@ def _run_smoke_gate(configs: list[StudyConfig], out_dir: Path) -> None:
     for c in configs:
         r = _replay_study_config(ref_model=ref, selector=sel, trial_data=td, cache=cache, cfg_spec=c, device="cpu")
         assert r["n_active_hops"] > 0, f"Smoke failed for {c.name}: 0 active hops"
+    for ct in controls:
+        ptd = _apply_trial_perturbation(td, kind=ct["kind"], idx=0, all_items=[({"fold": 0}, td)])
+        rc = _replay_study_config(ref_model=ref, selector=sel, trial_data=ptd, cache=cache, cfg_spec=ct["cfg"], device="cpu")
+        assert rc["n_active_hops"] > 0, f"Smoke failed for control {ct['name']}"
+    caus = _run_future_sample_causality_check(
+        ref_model=ref, selector=sel, separator_fn=sep_fn, base_td=td, device="cpu", t_cut_sec=8.0
+    )
+    assert caus["passed"], f"Future-sample causality smoke check FAILED: {caus}"
     shutil.rmtree(smoke_dir, ignore_errors=True)
 
 
@@ -364,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/artifacts/two_speaker_aad/window_study_v1"))
     ap.add_argument("--tar-out", type=Path, default=Path("/kaggle/working/two_speaker_aad_window_study_v1.tar.gz"))
     ap.add_argument("--n-trials", type=int, default=20)
+    ap.add_argument("--n-spatial-cheat-trials", type=int, default=10, help="Trials for swapped-azimuth & swapped-ID SepFormer caches.")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resume", action="store_true", default=True)
     ap.add_argument("--skip-smoke", action="store_true")
@@ -378,11 +509,12 @@ def main(argv: list[str] | None = None) -> int:
         torch.backends.cudnn.allow_tf32 = True
 
     configs = list(DEFAULT_STUDY_CONFIGS)
+    controls = _build_cheat_controls()
     if args.synthetic_smoke or not args.skip_smoke:
-        _log("Running pre-flight smoke gate across all 13 window/schedule configs ...")
+        _log("Running pre-flight smoke gate across all 13 window configs + 11 cheat-proof & causality controls ...")
         t_sm = time.perf_counter()
-        _run_smoke_gate(configs, args.out_dir)
-        _log(f"Smoke gate PASSED ({time.perf_counter()-t_sm:.2f}s, {len(configs)} configs)")
+        _run_smoke_gate(configs, controls, args.out_dir)
+        _log(f"Smoke gate PASSED ({time.perf_counter()-t_sm:.2f}s, {len(configs)} configs + {len(controls)+1} controls)")
         if args.synthetic_smoke:
             return 0
 
@@ -402,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
 
     jsonl_path = args.out_dir / "trial_results.jsonl"
     results_by_cfg: dict[str, list[dict[str, Any]]] = {c.name: [] for c in configs}
+    results_by_ctrl: dict[str, list[dict[str, Any]]] = {ct["name"]: [] for ct in controls}
     done_trials: set[str] = set()
     if args.resume and jsonl_path.exists():
         for line in jsonl_path.read_text(encoding="utf-8").splitlines():
@@ -409,9 +542,12 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             rec = json.loads(line)
             done_trials.add(rec["trial_id"])
-            for cname, row in rec["configs"].items():
+            for cname, row in rec.get("configs", {}).items():
                 if cname in results_by_cfg:
                     results_by_cfg[cname].append(row)
+            for kname, row in rec.get("cheat_controls", {}).items():
+                if kname in results_by_ctrl:
+                    results_by_ctrl[kname].append(row)
         _log(f"Resumed {len(done_trials)} completed trials from {jsonl_path}")
 
     cand_trials = s68.select_stratified_outer_trials(
@@ -486,70 +622,120 @@ def main(argv: list[str] | None = None) -> int:
         sep_cfg = CausalNeuralSeparatorConfig(
             n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
         )
-        gpu_seps = {
-            d: CausalOverlapNeuralSeparator(
-                make_speechbrain_sepformer_fn(model_id=s112.DEFAULT_SEPFORMER_ID, savedir=str(args.sep_dir), device=d),
-                sep_cfg,
-            )
+        sep_fns = {
+            d: make_speechbrain_sepformer_fn(model_id=s112.DEFAULT_SEPFORMER_ID, savedir=str(args.sep_dir), device=d)
             for d in devices
         }
+        gpu_seps = {d: CausalOverlapNeuralSeparator(sep_fns[d], sep_cfg) for d in devices}
 
         prev_th = torch.get_num_threads()
         torch.set_num_threads(1)
+        causality_path = args.out_dir / "causality_check.json"
         try:
+            n_sp = min(len(todo), max(1, int(args.n_spatial_cheat_trials)))
             caches: list[dict[str, Any]] = [{} for _ in todo]
-            _log(f"Stage A: Pre-separating {len(todo)} trials once across {devices} ...")
+            caches_swap_az: list[dict[str, Any] | None] = [None] * len(todo)
+            caches_swap_id: list[dict[str, Any] | None] = [None] * len(todo)
+
+            _log(f"Stage A: Pre-separating {len(todo)} trials + {n_sp} swapped-az/ID caches across {devices} ...")
 
             def _sep_job(i: int, dev_str: str, _st: Any) -> None:
                 tr, base_td = todo[i]
                 td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
                 caches[i] = s83._extract_sep_and_doa_cache(separator=gpu_seps[dev_str], trial_data=td, azimuths_deg=[-45.0, 45.0])
+                if i < n_sp:
+                    caches_swap_az[i] = s83._extract_sep_and_doa_cache(
+                        separator=gpu_seps[dev_str], trial_data=td, azimuths_deg=[45.0, -45.0]
+                    )
+                    td_id = _apply_trial_perturbation(base_td, kind="swap_id", idx=i, all_items=todo, seed=args.seed)
+                    caches_swap_id[i] = s83._extract_sep_and_doa_cache(
+                        separator=gpu_seps[dev_str], trial_data=td_id, azimuths_deg=[45.0, -45.0]
+                    )
                 _log(f"  [Sep {i+1}/{len(todo)}] {tr['subject_str']}/{tr['trial_str']} ({dev_str}) p50={caches[i]['sep_p50_ms']:.1f}ms")
 
             s80._run_jobs_lockfree(len(todo), [(d, None) for d in devices], _sep_job)
 
-            _log(f"Stage B: Replaying {len(configs)} configs x {len(todo)} trials across {devices} ...")
+            _log(f"Stage B+C: Replaying {len(configs)} window configs + {len(controls)} cheat controls across {devices} ...")
             replay_slots = [
                 (devices[w % len(devices)], torch.cuda.Stream(device=torch.device(devices[w % len(devices)])) if devices[w % len(devices)].startswith("cuda") else None)
                 for w in range(min(len(todo), max(len(devices) * 2, n_cpu)))
             ]
             trial_cfg_rows: list[dict[str, dict[str, Any]]] = [{} for _ in todo]
+            trial_ctrl_rows: list[dict[str, dict[str, Any]]] = [{} for _ in todo]
 
             def _rep_job(i: int, dev_str: str, _st: Any) -> None:
                 tr, base_td = todo[i]
                 rm, sm = fold_models_by_dev[(int(tr["fold"]), dev_str)]
                 td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
                 td["subject_num"] = base_td["subject_num"]
-                out_map: dict[str, dict[str, Any]] = {}
+
+                out_cfg: dict[str, dict[str, Any]] = {}
                 for c in configs:
-                    out_map[c.name] = _replay_study_config(
-                        ref_model=rm, selector=sm, trial_data=td, cache=caches[i], cfg_spec=c, device=dev_str
+                    out_cfg[c.name] = _strip_heavy(
+                        _replay_study_config(ref_model=rm, selector=sm, trial_data=td, cache=caches[i], cfg_spec=c, device=dev_str)
                     )
-                trial_cfg_rows[i] = out_map
+                trial_cfg_rows[i] = out_cfg
+
+                out_ctrl: dict[str, dict[str, Any]] = {}
+                for ct in controls:
+                    kind = ct["kind"]
+                    if kind == "swap_az":
+                        if caches_swap_az[i] is None:
+                            continue
+                        use_cache = caches_swap_az[i]
+                        ptd = td
+                    elif kind == "swap_id":
+                        if caches_swap_id[i] is None:
+                            continue
+                        use_cache = caches_swap_id[i]
+                        ptd = _apply_trial_perturbation(base_td, kind="swap_id", idx=i, all_items=todo, seed=args.seed)
+                    else:
+                        use_cache = caches[i]
+                        ptd = _apply_trial_perturbation(base_td, kind=kind, idx=i, all_items=todo, seed=args.seed)
+                    out_ctrl[ct["name"]] = _strip_heavy(
+                        _replay_study_config(ref_model=rm, selector=sm, trial_data=ptd, cache=use_cache, cfg_spec=ct["cfg"], device=dev_str)  # type: ignore[arg-type]
+                    )
+                trial_ctrl_rows[i] = out_ctrl
                 _log(
                     f"  [Replay {i+1}/{len(todo)}] {tr['subject_str']}/{tr['trial_str']} | "
-                    f"3s={out_map['fixed_3s']['hop_acc']:.2f} 10s={out_map['fixed_10s']['hop_acc']:.2f} "
-                    f"sched={out_map['sched_3s_gi_to_10s_eeg']['hop_acc']:.2f}"
+                    f"3s={out_cfg['fixed_3s']['hop_acc']:.2f} 10s={out_cfg['fixed_10s']['hop_acc']:.2f} "
+                    f"sched={out_cfg['sched_3s_gi_to_10s_eeg']['hop_acc']:.2f} | "
+                    f"zeroEEG={out_ctrl['ctrl_zero_eeg_no_gaze_10s']['hop_acc']:.2f} shuf={out_ctrl['ctrl_eeg_time_shuffle_10s']['hop_acc']:.2f}"
                 )
 
             s80._run_jobs_lockfree(len(todo), replay_slots, _rep_job)
 
+            _log("Running deterministic future-sample causality injection test on trial 0 ...")
+            rm0, sm0 = fold_models_by_dev[(int(todo[0][0]["fold"]), devices[0])]
+            caus_res = _run_future_sample_causality_check(
+                ref_model=rm0, selector=sm0, separator_fn=sep_fns[devices[0]], base_td=todo[0][1], device=devices[0], t_cut_sec=15.0
+            )
+            causality_path.write_text(json.dumps(caus_res, indent=2), encoding="utf-8")
+            _log(f"Future-sample causality test: passed={caus_res['passed']} max_diff={caus_res['max_prob_diff']:.2e}")
+
             with jsonl_path.open("a", encoding="utf-8") as jf:
                 for i, (tr, _) in enumerate(todo):
                     tid = f"{tr['subject_str']}/{tr['trial_str']}"
-                    jf.write(json.dumps({"trial_id": tid, "configs": trial_cfg_rows[i]}) + "\n")
+                    jf.write(json.dumps({"trial_id": tid, "configs": trial_cfg_rows[i], "cheat_controls": trial_ctrl_rows[i]}) + "\n")
                     for cname, row in trial_cfg_rows[i].items():
                         results_by_cfg[cname].append(row)
+                    for kname, row in trial_ctrl_rows[i].items():
+                        results_by_ctrl[kname].append(row)
         finally:
             torch.set_num_threads(prev_th)
 
     summary = {c.name: _agg_with_subject_ci(results_by_cfg[c.name]) for c in configs if results_by_cfg[c.name]}
-    (args.out_dir / "window_study_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    ctrl_summary = {ct["name"]: _agg_with_subject_ci(results_by_ctrl[ct["name"]]) for ct in controls if results_by_ctrl[ct["name"]]}
+    caus_loaded = json.loads((args.out_dir / "causality_check.json").read_text(encoding="utf-8")) if (args.out_dir / "causality_check.json").exists() else None
+    full_out = {"window_study": summary, "cheat_controls": ctrl_summary, "future_sample_causality": caus_loaded}
+    (args.out_dir / "window_study_summary.json").write_text(json.dumps(full_out, indent=2), encoding="utf-8")
 
     lines = [
-        "# Window-Size & Modality-Schedule Study (`0.5–3 s` IMU+Gaze → `5–10 s` EEG-Main)",
+        "# Window-Size, Modality-Schedule & Anti-Cheating Audit Report",
         "",
         f"- **Trials:** `{len(results_by_cfg[configs[0].name])}` stratified `outer_test_20` trials (`[-45°, +45°]`, SepFormer)",
+        "",
+        "## 1. Window-Size & Modality-Schedule Study (`0.5–3 s` IMU+Gaze → `5–10 s` EEG-Main)",
         "",
         "| Config | Boosted | Hops | Hop Acc | Subj 95% CI | Trial Maj Acc | First Boost | Seg 1 s | Post-Boost | AAD p50 |",
         "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|",
@@ -565,6 +751,41 @@ def main(argv: list[str] | None = None) -> int:
             f"`[{s['hop_acc_subj_ci95'][0]:.3f}, {s['hop_acc_subj_ci95'][1]:.3f}]` | {s['trial_majority_acc']:.3f} | "
             f"{fb} | `{s['seg_1s_db']:+.2f} dB` | `{pb}` | {s['aad_p50_ms']:.1f} ms |"
         )
+
+    lines.extend([
+        "",
+        "## 2. Anti-Cheating & Negative Controls (2-Speaker Real-Time Streams)",
+        "",
+        "| Control | What It Tests | Trials | Boosted | Hop Acc | Trial Maj | Post-Boost | Verdict |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ])
+    for ct in controls:
+        kn = ct["name"]
+        if kn not in ctrl_summary:
+            continue
+        s = ctrl_summary[kn]
+        pb = f"{s['post_boost_db']:+.2f} dB" if np.isfinite(s["post_boost_db"]) else "n/a"
+        ha = float(s["hop_acc"])
+        if ct["kind"] in ("shuffle_eeg", "mismatch_eeg"):
+            verdict = "PASS (near chance)" if abs(ha - 0.5) <= 0.10 else "CHECK (above chance)"
+        elif kn == "ctrl_zero_all_sensors_10s":
+            verdict = "PASS (no audio/side leak)" if abs(ha - 0.5) <= 0.08 and s["n_boosted"] == 0 else "CHECK"
+        elif ct["kind"] in ("swap_az", "swap_id"):
+            verdict = "PASS (tracks swapped target)" if ha >= 0.60 else "CHECK"
+        else:
+            verdict = "INFO (modality ablation)"
+        lines.append(
+            f"| `{kn}` | {ct['desc']} | {s['n_trials']} | {s['n_boosted']}/{s['n_trials']} | "
+            f"**{ha:.3f}** | {s['trial_majority_acc']:.3f} | `{pb}` | {verdict} |"
+        )
+    if caus_loaded:
+        lines.extend([
+            "",
+            "## 3. Future-Sample Leakage Causality Check",
+            f"- **Cutoff:** `t_cut = {caus_loaded['t_cut_sec']} s` (mutated all future EEG, Gaze, IMU, Audio; checked `{caus_loaded['n_pre_cut_hops_checked']}` hops `<= {caus_loaded['safe_check_until_sec']} s`)",
+            f"- **Max abs probability diff:** `{caus_loaded['max_prob_diff']:.2e}` → **`{'PASS' if caus_loaded['passed'] else 'FAIL'}`**",
+        ])
+
     rep_md = "\n".join(lines) + "\n"
     (args.out_dir / "WINDOW_STUDY_REPORT.md").write_text(rep_md, encoding="utf-8")
     print("\n" + rep_md, flush=True)

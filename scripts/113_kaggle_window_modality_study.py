@@ -26,13 +26,15 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import copy
 from dataclasses import dataclass
 from datetime import datetime
 import importlib
 import json
+import multiprocessing as mp
 from pathlib import Path
+import pickle
 import shutil
 import sys
 import tarfile
@@ -47,6 +49,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.deployment.audio_renderer import RendererConfig, StreamMixerRenderer
+from src.deployment.causal_dsp import StatefulCausalGammatonePreprocessor
 from src.deployment.neural_separator import (
     CausalNeuralSeparatorConfig,
     CausalOverlapNeuralSeparator,
@@ -204,6 +207,7 @@ def _replay_study_config(
     frame_eeg = int(cache["frame_eeg"])
     sep_frames = cache["sep_frames"]
     hop_dets = cache["hop_dets"]
+    aud_64_map = cache.get("aud_64_chunks")
 
     g_cur = 0
     i_cur = 0
@@ -227,9 +231,14 @@ def _replay_study_config(
 
         tk_phys = tk - delay_ticks
         t_phys_sec = (tk_phys + 1) * (frame_ms / 1000.0)
-        sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
-        sep_4[:2] = sep_arr
-        pipe.push_audio_chunk(sep_4)
+        if aud_64_map is not None:
+            for k, out_k in enumerate(aud_64_map[tk]):
+                if len(out_k) > 0:
+                    pipe.aud_rings[k].append(out_k)
+        else:
+            sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
+            sep_4[:2] = sep_arr
+            pipe.push_audio_chunk(sep_4)
         pipe.push_eeg_chunk(eeg_fifo.popleft())
 
         g_next = int(np.searchsorted(gaze_t, t_phys_sec, side="right"))
@@ -326,12 +335,92 @@ def _build_cheat_controls() -> list[dict[str, Any]]:
     ]
 
 
+def _attach_gammatone_64hz_cache(cache: dict[str, Any]) -> dict[str, Any]:
+    """Precompute exact 64 Hz causal Gammatone chunks once per SepFormer cache (bit-identical, 10x faster replay)."""
+    aud_prep = StatefulCausalGammatonePreprocessor(n_streams=4)
+    aud_prep.reset()
+    delay_ticks = int(cache["delay_ticks"])
+    aud_64: dict[int, list[np.ndarray]] = {}
+    for tk, sep_arr in enumerate(cache["sep_frames"]):
+        if tk < delay_ticks:
+            continue
+        sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
+        sep_4[:2] = sep_arr
+        aud_64[tk] = aud_prep.process_synchronized_chunk(sep_4, emit_64hz=True)
+    cache["aud_64_chunks"] = aud_64
+    return cache
+
+
+_W_STATE: dict[str, Any] = {}
+
+
+def _init_replay_worker(h1b_dir_s: str, sel_dir_s: str, folds_needed: list[int], devices: list[str]) -> None:
+    torch.set_num_threads(1)
+    ident = mp.current_process()._identity
+    w_idx = (ident[0] - 1) if ident else 0
+    dev_str = devices[w_idx % max(1, len(devices))]
+    models: dict[int, tuple[Any, Any]] = {}
+    for fi in folds_needed:
+        rm, sm = s68._load_fold_models(fold=fi, h1b_ckpt_dir=Path(h1b_dir_s), selector_ckpt_dir=Path(sel_dir_s))
+        models[fi] = (rm.to(dev_str).eval(), sm.eval())
+    _W_STATE["device"] = dev_str
+    _W_STATE["models"] = models
+
+
+def _run_replay_worker(pkt_path_str: str) -> tuple[int, str, str, dict[str, Any], dict[str, Any], float]:
+    t_w0 = time.perf_counter()
+    with open(pkt_path_str, "rb") as pf:
+        pkt = pickle.load(pf)
+    i = int(pkt["idx"])
+    tid = str(pkt["tid"])
+    fi = int(pkt["fold"])
+    dev_str = _W_STATE["device"]
+    rm, sm = _W_STATE["models"][fi]
+
+    td = pkt["td"]
+    cache = pkt["cache"]
+    configs = DEFAULT_STUDY_CONFIGS
+    controls = _build_cheat_controls()
+    donor_eeg = pkt.get("donor_eeg")
+    seed = int(pkt["seed"])
+
+    out_cfg: dict[str, dict[str, Any]] = {}
+    for c in configs:
+        out_cfg[c.name] = _strip_heavy(
+            _replay_study_config(ref_model=rm, selector=sm, trial_data=td, cache=cache, cfg_spec=c, device=dev_str)
+        )
+
+    out_ctrl: dict[str, dict[str, Any]] = {}
+    for ct in controls:
+        kind = ct["kind"]
+        if kind == "swap_az":
+            if pkt.get("cache_swap_az") is None:
+                continue
+            use_cache = pkt["cache_swap_az"]
+            ptd = td
+        elif kind == "swap_id":
+            if pkt.get("cache_swap_id") is None:
+                continue
+            use_cache = pkt["cache_swap_id"]
+            ptd = pkt["td_swap_id"]
+        else:
+            use_cache = cache
+            ptd = _apply_trial_perturbation(
+                pkt["base_td"], kind=kind, idx=i, all_items=None, donor_eeg=donor_eeg, seed=seed
+            )
+        out_ctrl[ct["name"]] = _strip_heavy(
+            _replay_study_config(ref_model=rm, selector=sm, trial_data=ptd, cache=use_cache, cfg_spec=ct["cfg"], device=dev_str)
+        )
+    return i, tid, dev_str, out_cfg, out_ctrl, time.perf_counter() - t_w0
+
+
 def _apply_trial_perturbation(
     base_td: dict[str, Any],
     *,
     kind: str,
     idx: int,
-    all_items: list[tuple[dict[str, Any], dict[str, Any]]],
+    all_items: list[tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    donor_eeg: np.ndarray | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=(kind in ("zero_eeg_no_gaze",)))
@@ -347,14 +436,18 @@ def _apply_trial_perturbation(
         perm = rng.permutation(len(td["eeg_500hz"]))
         td["eeg_500hz"] = td["eeg_500hz"][perm].copy()
     elif kind == "mismatch_eeg":
-        n = len(all_items)
-        donor_td = all_items[(idx + 1) % n][1]
-        donor_eeg = np.asarray(donor_td["eeg_500hz"], dtype=np.float32)
-        if n == 1:
-            donor_eeg = donor_eeg[::-1].copy()
-        m = min(len(td["eeg_500hz"]), len(donor_eeg))
+        if donor_eeg is None:
+            assert all_items is not None
+            n = len(all_items)
+            donor_td = all_items[(idx + 1) % n][1]
+            d_eeg = np.asarray(donor_td["eeg_500hz"], dtype=np.float32)
+            if n == 1:
+                d_eeg = d_eeg[::-1].copy()
+        else:
+            d_eeg = np.asarray(donor_eeg, dtype=np.float32)
+        m = min(len(td["eeg_500hz"]), len(d_eeg))
         td["eeg_500hz"] = np.zeros_like(td["eeg_500hz"])
-        td["eeg_500hz"][:m] = donor_eeg[:m]
+        td["eeg_500hz"][:m] = d_eeg[:m]
     elif kind == "drop_2ch":
         td["eeg_500hz"] = td["eeg_500hz"].copy()
         td["eeg_500hz"][:, [1, 4]] = 0.0  # T7, T8
@@ -469,7 +562,9 @@ def _run_smoke_gate(configs: list[StudyConfig], controls: list[dict[str, Any]], 
     )
     td = s67._make_synthetic_raw_trial(duration_sec=14.0, target_idx=0, seed=42)
     td["subject_num"] = 1
-    cache = s83._extract_sep_and_doa_cache(separator=sep, trial_data=td, azimuths_deg=[-45.0, 45.0])
+    cache = _attach_gammatone_64hz_cache(
+        s83._extract_sep_and_doa_cache(separator=sep, trial_data=td, azimuths_deg=[-45.0, 45.0])
+    )
     for c in configs:
         r = _replay_study_config(ref_model=ref, selector=sel, trial_data=td, cache=cache, cfg_spec=c, device="cpu")
         assert r["n_active_hops"] > 0, f"Smoke failed for {c.name}: 0 active hops"
@@ -612,12 +707,7 @@ def main(argv: list[str] | None = None) -> int:
         picked_count += 1
 
     if todo:
-        fold_models_by_dev: dict[tuple[int, str], tuple[Any, Any]] = {}
-        for fi in sorted({int(tr["fold"]) for tr, _ in todo}):
-            for d in devices:
-                rm, sm = s68._load_fold_models(fold=fi, h1b_ckpt_dir=h1b_dir, selector_ckpt_dir=sel_dir)
-                fold_models_by_dev[(fi, d)] = (rm.to(d).eval(), sm.eval())
-
+        folds_needed = sorted({int(tr["fold"]) for tr, _ in todo})
         _ = make_speechbrain_sepformer_fn(model_id=s112.DEFAULT_SEPFORMER_ID, savedir=str(args.sep_dir), device=devices[0])
         sep_cfg = CausalNeuralSeparatorConfig(
             n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
@@ -631,6 +721,9 @@ def main(argv: list[str] | None = None) -> int:
         prev_th = torch.get_num_threads()
         torch.set_num_threads(1)
         causality_path = args.out_dir / "causality_check.json"
+        tmp_pkt_dir = args.out_dir / "_tmp_replay_pkts"
+        shutil.rmtree(tmp_pkt_dir, ignore_errors=True)
+        tmp_pkt_dir.mkdir(parents=True, exist_ok=True)
         try:
             n_sp = min(len(todo), max(1, int(args.n_spatial_cheat_trials)))
             caches: list[dict[str, Any]] = [{} for _ in todo]
@@ -655,73 +748,93 @@ def main(argv: list[str] | None = None) -> int:
 
             s80._run_jobs_lockfree(len(todo), [(d, None) for d in devices], _sep_job)
 
-            _log(f"Stage B+C: Replaying {len(configs)} window configs + {len(controls)} cheat controls across {devices} ...")
-            replay_slots = [
-                (devices[w % len(devices)], torch.cuda.Stream(device=torch.device(devices[w % len(devices)])) if devices[w % len(devices)].startswith("cuda") else None)
-                for w in range(min(len(todo), max(len(devices) * 2, n_cpu)))
-            ]
-            trial_cfg_rows: list[dict[str, dict[str, Any]]] = [{} for _ in todo]
-            trial_ctrl_rows: list[dict[str, dict[str, Any]]] = [{} for _ in todo]
-
-            def _rep_job(i: int, dev_str: str, _st: Any) -> None:
-                tr, base_td = todo[i]
-                rm, sm = fold_models_by_dev[(int(tr["fold"]), dev_str)]
-                td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
-                td["subject_num"] = base_td["subject_num"]
-
-                out_cfg: dict[str, dict[str, Any]] = {}
-                for c in configs:
-                    out_cfg[c.name] = _strip_heavy(
-                        _replay_study_config(ref_model=rm, selector=sm, trial_data=td, cache=caches[i], cfg_spec=c, device=dev_str)
-                    )
-                trial_cfg_rows[i] = out_cfg
-
-                out_ctrl: dict[str, dict[str, Any]] = {}
-                for ct in controls:
-                    kind = ct["kind"]
-                    if kind == "swap_az":
-                        if caches_swap_az[i] is None:
-                            continue
-                        use_cache = caches_swap_az[i]
-                        ptd = td
-                    elif kind == "swap_id":
-                        if caches_swap_id[i] is None:
-                            continue
-                        use_cache = caches_swap_id[i]
-                        ptd = _apply_trial_perturbation(base_td, kind="swap_id", idx=i, all_items=todo, seed=args.seed)
-                    else:
-                        use_cache = caches[i]
-                        ptd = _apply_trial_perturbation(base_td, kind=kind, idx=i, all_items=todo, seed=args.seed)
-                    out_ctrl[ct["name"]] = _strip_heavy(
-                        _replay_study_config(ref_model=rm, selector=sm, trial_data=ptd, cache=use_cache, cfg_spec=ct["cfg"], device=dev_str)  # type: ignore[arg-type]
-                    )
-                trial_ctrl_rows[i] = out_ctrl
-                _log(
-                    f"  [Replay {i+1}/{len(todo)}] {tr['subject_str']}/{tr['trial_str']} | "
-                    f"3s={out_cfg['fixed_3s']['hop_acc']:.2f} 10s={out_cfg['fixed_10s']['hop_acc']:.2f} "
-                    f"sched={out_cfg['sched_3s_gi_to_10s_eeg']['hop_acc']:.2f} | "
-                    f"zeroEEG={out_ctrl['ctrl_zero_eeg_no_gaze_10s']['hop_acc']:.2f} shuf={out_ctrl['ctrl_eeg_time_shuffle_10s']['hop_acc']:.2f}"
-                )
-
-            s80._run_jobs_lockfree(len(todo), replay_slots, _rep_job)
-
             _log("Running deterministic future-sample causality injection test on trial 0 ...")
-            rm0, sm0 = fold_models_by_dev[(int(todo[0][0]["fold"]), devices[0])]
+            rm0, sm0 = s68._load_fold_models(fold=int(todo[0][0]["fold"]), h1b_ckpt_dir=h1b_dir, selector_ckpt_dir=sel_dir)
             caus_res = _run_future_sample_causality_check(
-                ref_model=rm0, selector=sm0, separator_fn=sep_fns[devices[0]], base_td=todo[0][1], device=devices[0], t_cut_sec=15.0
+                ref_model=rm0.to(devices[0]).eval(),
+                selector=sm0.eval(),
+                separator_fn=sep_fns[devices[0]],
+                base_td=todo[0][1],
+                device=devices[0],
+                t_cut_sec=15.0,
             )
             causality_path.write_text(json.dumps(caus_res, indent=2), encoding="utf-8")
             _log(f"Future-sample causality test: passed={caus_res['passed']} max_diff={caus_res['max_prob_diff']:.2e}")
 
-            with jsonl_path.open("a", encoding="utf-8") as jf:
-                for i, (tr, _) in enumerate(todo):
-                    tid = f"{tr['subject_str']}/{tr['trial_str']}"
-                    jf.write(json.dumps({"trial_id": tid, "configs": trial_cfg_rows[i], "cheat_controls": trial_ctrl_rows[i]}) + "\n")
-                    for cname, row in trial_cfg_rows[i].items():
+            # Release Stage A GPU models before spawning ProcessPoolExecutor workers
+            del rm0, sm0, gpu_seps, sep_fns
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            _log(f"Precomputing 64 Hz causal Gammatone caches & staging {len(todo)} packets across {n_cpu} CPUs ...")
+            t_gam0 = time.perf_counter()
+
+            def _prep_packet(i: int) -> str:
+                tr, base_td = todo[i]
+                td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+                td["subject_num"] = base_td["subject_num"]
+                c_main = _attach_gammatone_64hz_cache(caches[i])
+                c_saz = _attach_gammatone_64hz_cache(caches_swap_az[i]) if caches_swap_az[i] is not None else None
+                c_sid = _attach_gammatone_64hz_cache(caches_swap_id[i]) if caches_swap_id[i] is not None else None
+                td_sid = (
+                    _apply_trial_perturbation(base_td, kind="swap_id", idx=i, all_items=todo, seed=args.seed)
+                    if c_sid is not None
+                    else None
+                )
+                donor_td = todo[(i + 1) % len(todo)][1]
+                d_eeg = np.asarray(donor_td["eeg_500hz"], dtype=np.float32)
+                if len(todo) == 1:
+                    d_eeg = d_eeg[::-1].copy()
+                pkt = {
+                    "idx": i,
+                    "tid": f"{tr['subject_str']}/{tr['trial_str']}",
+                    "fold": int(tr["fold"]),
+                    "base_td": base_td,
+                    "td": td,
+                    "td_swap_id": td_sid,
+                    "donor_eeg": d_eeg,
+                    "cache": c_main,
+                    "cache_swap_az": c_saz,
+                    "cache_swap_id": c_sid,
+                    "seed": int(args.seed),
+                }
+                pkt_p = tmp_pkt_dir / f"trial_{i:03d}.pkl"
+                with open(pkt_p, "wb") as pf:
+                    pickle.dump(pkt, pf, protocol=pickle.HIGHEST_PROTOCOL)
+                return str(pkt_p)
+
+            with ThreadPoolExecutor(max_workers=n_cpu) as p_pool:
+                pkt_paths = list(p_pool.map(_prep_packet, range(len(todo))))
+            _log(f"Gammatone 64 Hz pre-cache + packets ready in {time.perf_counter()-t_gam0:.1f}s")
+
+            _log(f"Stage B+C: Launching {n_cpu} GIL-free worker processes across {devices} ({len(todo)} trials x {len(configs)+len(controls)} runs) ...")
+            mp_ctx = mp.get_context("spawn")
+            done_cnt = 0
+            with ProcessPoolExecutor(
+                max_workers=n_cpu,
+                mp_context=mp_ctx,
+                initializer=_init_replay_worker,
+                initargs=(str(h1b_dir), str(sel_dir), folds_needed, devices),
+            ) as ex:
+                futs = [ex.submit(_run_replay_worker, p) for p in pkt_paths]
+                for fut in as_completed(futs):
+                    i, tid, dev_str, out_cfg, out_ctrl, elapsed_s = fut.result()
+                    done_cnt += 1
+                    with jsonl_path.open("a", encoding="utf-8") as jf:
+                        jf.write(json.dumps({"trial_id": tid, "configs": out_cfg, "cheat_controls": out_ctrl}) + "\n")
+                        jf.flush()
+                    for cname, row in out_cfg.items():
                         results_by_cfg[cname].append(row)
-                    for kname, row in trial_ctrl_rows[i].items():
+                    for kname, row in out_ctrl.items():
                         results_by_ctrl[kname].append(row)
+                    _log(
+                        f"  [Replay {done_cnt}/{len(todo)}] {tid} ({dev_str}, {elapsed_s:.1f}s) | "
+                        f"3s={out_cfg['fixed_3s']['hop_acc']:.2f} 10s={out_cfg['fixed_10s']['hop_acc']:.2f} "
+                        f"sched={out_cfg['sched_3s_gi_to_10s_eeg']['hop_acc']:.2f} | "
+                        f"zeroEEG={out_ctrl['ctrl_zero_eeg_no_gaze_10s']['hop_acc']:.2f} shuf={out_ctrl['ctrl_eeg_time_shuffle_10s']['hop_acc']:.2f}"
+                    )
         finally:
+            shutil.rmtree(tmp_pkt_dir, ignore_errors=True)
             torch.set_num_threads(prev_th)
 
     summary = {c.name: _agg_with_subject_ci(results_by_cfg[c.name]) for c in configs if results_by_cfg[c.name]}

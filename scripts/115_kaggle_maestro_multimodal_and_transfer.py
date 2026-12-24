@@ -6,22 +6,20 @@ Track 2:
       MAESTRO_6 : FC5, T7, CP5 | FC6, T8, CP6
       MAESTRO_8 : FC5, T7, CP5, P7 | FC6, T8, CP6, P8
       MAESTRO_10: F7, FC5, T7, CP5, P7 | F8, FC6, T8, CP6, P8
-  - Verifies live Gaze/IMU NaN/non-monotonic/warmup/10Hz-LP fixes.
-  - Compares EEG-only, Gaze-only, IMU-only, EEG+Gaze, EEG+IMU, EEG+Gaze+IMU on
-    synchronized 2-speaker MAESTRO trials with true recorded azimuths (`real_az`)
-    under subject-independent Grouped LOSO.
-  - If raw HF MAESTRO download requires HF_TOKEN (`401 Unauthorized`), cleanly falls back to
-    the attached offline `/kaggle/input` 6-ch MAESTRO multimodal caches (`b2_packed_8000.npz`,
-    `stage3_8_gaze_cache.npz`, `imu_seq_64hz_v1.npz`, `stage3_6_oof_predictions.npz`) so
-    `MAESTRO_6` multimodal + `DTU_6 -> MAESTRO_6` transfer still run end-to-end.
+  - Applies strictly window-contained `equalize_modulation_4_8_hz` + `quantile_match_multiband_candidates`
+    across the 2 competing candidate audio streams so EEG models cannot exploit marginal audio
+    SNR/envelope asymmetries (`ctrl_time_shuffle` / `ctrl_audio_mismatch` must remain ~50% chance).
+  - Extracts SO(3) headset-frame candidate-relative Gaze & IMU features (`compute_candidate_relative_features`)
+    and evaluates EEG-only, Gaze-only, IMU-only, EEG+Gaze, EEG+IMU, EEG+Gaze+IMU under Grouped LOSO.
 
 Track 3:
-  - Transfers DTU-6 trained EEG encoder -> MAESTRO-6 (reinitializing task head and
-    fine-tuning strictly on MAESTRO training subjects), reported separately.
+  - Auto-discovers `DTU_6` checkpoints (`fold_00..05.pt`) under `/kaggle/input` and `/kaggle/working`,
+    transfers the DTU-6 EEG encoder to MAESTRO-6, reinitializes the task head, fine-tunes on MAESTRO
+    training subjects only, and reports transfer separately from MAESTRO-trained models.
 
 Usage:
   python -u scripts/115_kaggle_maestro_multimodal_and_transfer.py --smoke-only
-  python -u scripts/115_kaggle_maestro_multimodal_and_transfer.py --dtu-ckpt-dir /kaggle/working/artifacts/dtu_channel_study/checkpoints/DTU_6
+  python -u scripts/115_kaggle_maestro_multimodal_and_transfer.py --n-folds 4 --epochs 20
 """
 
 from __future__ import annotations
@@ -40,6 +38,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import traceback
 from typing import Any, Sequence
 
 import numpy as np
@@ -50,13 +49,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.data.imu_sequence_builder import FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
+from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
 from src.deployment.causal_dsp import StatefulCausalEEGPreprocessor, StatefulCausalGammatonePreprocessor
 from src.deployment.imu_streaming_preprocessor import StatefulCausalIMUPreprocessor
 from src.deployment.raw_realtime_pipeline import CausalZOHGazeTracker
 from src.models.ref_c_aad import RefCAADModel, SegmentedCouplingHead
-from src.preprocessing.candidate_relative_geometry import extract_headset_gaze_unit_vectors
+from src.preprocessing.candidate_relative_geometry import (
+    MAESTRO_SPEAKER_AZIMUTH_DEG,
+    azimuth_deg_to_head_unit_vec,
+    compute_candidate_relative_features,
+    extract_headset_gaze_unit_vectors,
+)
 from src.preprocessing.montage import MAESTRO_32_CHANNELS
+from src.preprocessing.multiband_audio import (
+    equalize_modulation_4_8_hz,
+    quantile_match_multiband_candidates,
+)
 
 s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
 
@@ -69,10 +77,13 @@ MAESTRO_10_IDX: dict[str, int] = {ch: i for i, ch in enumerate(MAESTRO_MONTAGES[
 MONTAGE_INDICES: dict[str, list[int]] = {
     name: [MAESTRO_10_IDX[ch] for ch in chs] for name, chs in MAESTRO_MONTAGES.items()
 }
-MAESTRO_AZIMUTHS_DEG: tuple[float, ...] = (-67.5, -22.5, 22.5, 67.5)
 PINNED_MAESTRO_REV = "534710be3a1132a83774bb6a80b7bf3f69a6d511"
 _FAST_IDX: dict[str, int] = {c: i for i, c in enumerate(FAST_CHANNELS)}
 _SLOW_IDX: dict[str, int] = {c: i for i, c in enumerate(SLOW_CHANNELS)}
+
+# Feature indices inside `compute_candidate_relative_features(..., include_gaze_free_yaw=True)` (16 dims)
+_GAZE_REL_IDX = [0, 1, 2, 3, 4, 5, 11]
+_IMU_REL_IDX = [6, 7, 8, 9, 10, 13, 14, 15]
 
 
 def _log(msg: str) -> None:
@@ -109,6 +120,18 @@ def _resolve_hf_token_silent() -> str | None:
     return None
 
 
+def _discover_dtu_ckpt_dir(explicit: Path | None, search_root: Path) -> Path | None:
+    if explicit is not None and (explicit / "fold_00.pt").exists():
+        return explicit
+    for base in (Path("/kaggle/working"), search_root):
+        if not base.exists():
+            continue
+        for fp in sorted(base.rglob("fold_00.pt")):
+            if fp.parent.name.upper() == "DTU_6":
+                return fp.parent
+    return None
+
+
 def _fast_pure_coupling_forward(model: RefCAADModel, eeg_btc: torch.Tensor, aud_bkmt: torch.Tensor) -> torch.Tensor:
     brain_enc = model.encode({"eeg": eeg_btc})["eeg"]
     bsz, n_cand, n_m, n_t = aud_bkmt.shape
@@ -138,7 +161,6 @@ def run_smoke_gate() -> dict[str, Any]:
             assert c.upper() in m32_upper, f"{name} channel {c} missing from MAESTRO_32_CHANNELS"
             assert c.upper() not in ("M1", "M2"), f"{name} must not include reference {c}"
 
-    # Gaze/IMU NaN, non-monotonic, and [-0.5, 0.0) warmup resilience
     imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True)
     imu_prep.reset()
     t_imu = np.array([-0.4, -0.2, np.nan, 0.1, 0.05, 0.2, 0.3], dtype=np.float64)
@@ -196,12 +218,7 @@ def run_smoke_gate() -> dict[str, Any]:
 
 
 def _discover_inputs(search_root: Path) -> dict[str, Path | None]:
-    found: dict[str, Path | None] = {
-        "oof_npz": None,
-        "b2_npz": None,
-        "gaze_npz": None,
-        "imu_npz": None,
-    }
+    found: dict[str, Path | None] = {"oof_npz": None, "b2_npz": None, "gaze_npz": None, "imu_npz": None}
     if not search_root.exists():
         return found
     for fp in sorted(search_root.rglob("*.npz")):
@@ -217,8 +234,42 @@ def _discover_inputs(search_root: Path) -> dict[str, Path | None]:
     return found
 
 
+def _apply_2spk_audio_matching(aud_n_2_t_b: np.ndarray) -> np.ndarray:
+    """Apply modeq4_8 + qmatch across the 2 candidates within each 10s window, returning (N, 2, B, T)."""
+    t0 = time.perf_counter()
+    a_eq = equalize_modulation_4_8_hz(aud_n_2_t_b, fs=64.0, low_hz=4.0, high_hz=8.0, taper_hz=1.0)
+    a_qm = quantile_match_multiband_candidates(a_eq, chunk=1000)
+    _log(f"Applied candidate-pair modeq4_8 + qmatch across {len(a_qm)} windows in {time.perf_counter() - t0:.1f}s")
+    return np.transpose(a_qm, (0, 1, 3, 2)).astype(np.float32)  # (N, 2, 8, T)
+
+
+def _compute_rel16(
+    g_unit: np.ndarray,
+    g_val: np.ndarray,
+    az_pairs: np.ndarray,
+    imu_gyro: np.ndarray,
+    imu_acc: np.ndarray,
+    imu_val: np.ndarray,
+) -> np.ndarray:
+    c_dirs = azimuth_deg_to_head_unit_vec(az_pairs)  # (N, 2, 3)
+    doa_c = np.ones((len(az_pairs), 2), dtype=np.float32)
+    rel = compute_candidate_relative_features(
+        torch.from_numpy(g_unit),
+        torch.from_numpy(g_val.astype(np.float32)),
+        torch.from_numpy(c_dirs),
+        torch.from_numpy(doa_c),
+        imu_gyro_head=torch.from_numpy(imu_gyro),
+        imu_acc_head=torch.from_numpy(imu_acc),
+        imu_valid=torch.from_numpy(imu_val.astype(np.float32)),
+        fs=64.0,
+        validate_linear_acc=False,
+        include_gaze_free_yaw=True,
+    )
+    return rel.numpy().astype(np.float32)  # (N, 2, 16)
+
+
 def build_offline_6ch_windows(inputs: dict[str, Path | None]) -> dict[str, np.ndarray]:
-    """Build synchronized 2-speaker MAESTRO-6 dataset strictly from offline `/kaggle/input` caches."""
+    """Build synchronized 2-speaker MAESTRO-6 dataset from `/kaggle/input` caches with strict candidate matching."""
     assert inputs["b2_npz"] and inputs["gaze_npz"] and inputs["imu_npz"] and inputs["oof_npz"]
     _log("Loading offline 6-ch MAESTRO caches (`b2_packed`, `stage3_8_gaze_cache`, `imu_seq_64hz_v1`, `stage3_6_oof`) ...")
 
@@ -227,9 +278,9 @@ def build_offline_6ch_windows(inputs: dict[str, Path | None]) -> dict[str, np.nd
     zi = np.load(str(inputs["imu_npz"]), allow_pickle=False)
     zo = np.load(str(inputs["oof_npz"]), allow_pickle=True)
 
-    eeg = zb["eeg"].astype(np.float32)          # (N, 640, 6)
-    aud_4 = zb["audio"].astype(np.float32)        # (N, 4, 640, 8)
-    seq_g = zg["seq_causal"].astype(np.float32)   # (N, 640, ...)
+    eeg = zb["eeg"].astype(np.float32)
+    aud_4 = zb["audio"].astype(np.float32)
+    seq_g = zg["seq_causal"].astype(np.float32)
     imu_slow = zi["slow" if "slow" in zi.files else "slow_w"].astype(np.float32)
     imu_fast = zi["fast" if "fast" in zi.files else "fast_w"].astype(np.float32)
     has_imu = zi["has_imu"].astype(bool)
@@ -237,52 +288,38 @@ def build_offline_6ch_windows(inputs: dict[str, Path | None]) -> dict[str, np.nd
     subjects = np.asarray([f"S{int(s):02d}" for s in zo["subjects"]], dtype=object)
     trial_ids = np.asarray(zo["trial_ids"], dtype=np.int64)
 
-    g_unit, g_val = extract_headset_gaze_unit_vectors(seq_g)  # (N, 640, 3), (N, 640)
-    gy_col = "gy_corr_s" if "gy_corr_s" in _FAST_IDX else "gy"
-    gy_dps = imu_fast[:, :, _FAST_IDX[gy_col]] * float(GYRO_SCALE_DPS)
-    iv_col = "sample_valid" if "sample_valid" in _SLOW_IDX else "valid"
-    iv = (imu_slow[:, :, _SLOW_IDX[iv_col]] > 0.5).astype(np.float32)
-    iv[~has_imu] = 0.0
+    g_unit, g_val = extract_headset_gaze_unit_vectors(seq_g)
+    imu_gyro = np.deg2rad(
+        imu_fast[:, :, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
+    ).astype(np.float32)
+    imu_acc = (
+        imu_fast[:, :, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)
+    ).astype(np.float32)
+    imu_val = (imu_slow[:, :, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
+    imu_val[~has_imu] = 0.0
 
-    # Deterministic 2-speaker pairing (target vs opposite-side competitor preserving real azimuth)
     n_win = len(y4)
-    aud_2_bkmt = np.empty((n_win, 2, 8, 640), dtype=np.float32)
-    g_scores = np.zeros((n_win, 2), dtype=np.float32)
-    i_scores = np.zeros((n_win, 2), dtype=np.float32)
+    aud_2_raw = np.empty((n_win, 2, 640, 8), dtype=np.float32)
+    az_pairs = np.empty((n_win, 2), dtype=np.float32)
     y2 = np.empty(n_win, dtype=np.int64)
-
-    # Accumulate relative cumulative yaw within each trial cleanly per window
-    yaw_win_mean = np.mean(np.cumsum(gy_dps, axis=1) / 64.0, axis=1)
 
     for i in range(n_win):
         tgt = int(y4[i])
         comp = (tgt + 2) % 4
         flip = ((int(zo["subjects"][i]) + int(trial_ids[i])) % 2) == 1
-        if flip:
-            s0, s1, yi = comp, tgt, 1
-        else:
-            s0, s1, yi = tgt, comp, 0
+        s0, s1, yi = (comp, tgt, 1) if flip else (tgt, comp, 0)
         y2[i] = yi
-        aud_2_bkmt[i, 0] = aud_4[i, s0].T
-        aud_2_bkmt[i, 1] = aud_4[i, s1].T
+        aud_2_raw[i, 0] = aud_4[i, s0]
+        aud_2_raw[i, 1] = aud_4[i, s1]
+        az_pairs[i] = [MAESTRO_SPEAKER_AZIMUTH_DEG[s0], MAESTRO_SPEAKER_AZIMUTH_DEG[s1]]
 
-        az_pair = np.array([MAESTRO_AZIMUTHS_DEG[s0], MAESTRO_AZIMUTHS_DEG[s1]], dtype=np.float32)
-        vecs = np.stack([np.sin(np.deg2rad(az_pair)), np.zeros_like(az_pair), np.cos(np.deg2rad(az_pair))], axis=1)
-        gvw = g_val[i] > 0.5
-        if np.sum(gvw) >= 8:
-            mg = np.mean(g_unit[i, gvw], axis=0)
-            nrm = float(np.linalg.norm(mg))
-            if nrm > 1e-6:
-                g_scores[i] = ((mg / nrm) @ vecs.T).astype(np.float32)
-        if np.mean(iv[i]) > 0.5:
-            yw = float(yaw_win_mean[i])
-            i_scores[i] = np.array([-abs(yw - az_pair[0]) / 90.0, -abs(yw - az_pair[1]) / 90.0], dtype=np.float32)
+    aud_bkmt = _apply_2spk_audio_matching(aud_2_raw)
+    rel16 = _compute_rel16(g_unit, g_val, az_pairs, imu_gyro, imu_acc, imu_val)
 
     return {
         "eeg": eeg,
-        "aud_bkmt": aud_2_bkmt,
-        "gaze_score": g_scores,
-        "imu_score": i_scores,
+        "aud_bkmt": aud_bkmt,
+        "rel16": rel16,
         "y": y2,
         "subj": subjects,
     }
@@ -377,17 +414,13 @@ def build_raw_10ch_windows(
 
             g_t, g_xyz, g_val = raw["gaze_t"], raw["gaze_xyz"], raw["gaze_valid"]
             i_t, i_acc, i_gyr = raw["imu_t"], raw["imu_acc"], raw["imu_gyro"]
-            g_pre = g_t < 0.0
-            if np.any(g_pre):
-                gaze_tr.push_samples(g_t[g_pre], g_xyz[g_pre], g_val[g_pre])
-            i_pre = i_t < 0.0
-            if np.any(i_pre):
-                imu_prep.push_cleaned_samples(i_t[i_pre], i_acc[i_pre], i_gyr[i_pre])
+            if np.any(g_t < 0.0):
+                gaze_tr.push_samples(g_t[g_t < 0.0], g_xyz[g_t < 0.0], g_val[g_t < 0.0])
+            if np.any(i_t < 0.0):
+                imu_prep.push_cleaned_samples(i_t[i_t < 0.0], i_acc[i_t < 0.0], i_gyr[i_t < 0.0])
 
-            g_pos = g_t >= 0.0
-            gaze_tr.push_samples(g_t[g_pos], g_xyz[g_pos], g_val[g_pos])
-            i_pos = i_t >= 0.0
-            imu_prep.push_cleaned_samples(i_t[i_pos], i_acc[i_pos], i_gyr[i_pos])
+            gaze_tr.push_samples(g_t[g_t >= 0.0], g_xyz[g_t >= 0.0], g_val[g_t >= 0.0])
+            imu_prep.push_cleaned_samples(i_t[i_t >= 0.0], i_acc[i_t >= 0.0], i_gyr[i_t >= 0.0])
 
             e500 = raw["eeg_500hz"]
             a2 = raw["aud_16khz"][[tgt, comp]]
@@ -410,16 +443,23 @@ def build_raw_10ch_windows(
             n_min = min(e64_all.shape[0], a64_all.shape[1])
             gw, gvw = gaze_tr.read_window(n_min, window_len=n_min)
             imu_res = imu_prep.read_window(n_min, window_len=n_min)
-            gy_dps = imu_res["fast_v2"][:, _FAST_IDX["gy"]] * float(GYRO_SCALE_DPS)
-            ig = np.stack([np.zeros_like(gy_dps), np.deg2rad(gy_dps), np.zeros_like(gy_dps)], axis=1).astype(np.float32)
+            if not imu_res["has_imu"]:
+                ig = np.zeros((n_min, 3), dtype=np.float32)
+                ia = np.zeros((n_min, 3), dtype=np.float32)
+                iv = np.zeros(n_min, dtype=np.float32)
+            else:
+                fv2, sv2 = imu_res["fast_v2"], imu_res["slow_v2"]
+                ig = np.deg2rad(fv2[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)).astype(np.float32)
+                ia = (fv2[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)).astype(np.float32)
+                iv = (sv2[:, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
 
             flip = (hash(trial_id) % 2) == 1
             if flip:
                 a64_all = a64_all[[1, 0]]
-                az_pair = np.array([MAESTRO_AZIMUTHS_DEG[comp], MAESTRO_AZIMUTHS_DEG[tgt]], dtype=np.float32)
+                az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[comp], MAESTRO_SPEAKER_AZIMUTH_DEG[tgt]], dtype=np.float32)
                 y = 1
             else:
-                az_pair = np.array([MAESTRO_AZIMUTHS_DEG[tgt], MAESTRO_AZIMUTHS_DEG[comp]], dtype=np.float32)
+                az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[tgt], MAESTRO_SPEAKER_AZIMUTH_DEG[comp]], dtype=np.float32)
                 y = 0
 
             return {
@@ -430,6 +470,8 @@ def build_raw_10ch_windows(
                 "gaze_dir": gw[:n_min],
                 "gaze_val": gvw[:n_min],
                 "imu_gyro": ig[:n_min],
+                "imu_acc": ia[:n_min],
+                "imu_val": iv[:n_min],
                 "cand_az": az_pair,
                 "target_idx": y,
             }
@@ -448,45 +490,48 @@ def build_raw_10ch_windows(
             gaze_dir=np.array([x["gaze_dir"] for x in items], dtype=object),
             gaze_val=np.array([x["gaze_val"] for x in items], dtype=object),
             imu_gyro=np.array([x["imu_gyro"] for x in items], dtype=object),
+            imu_acc=np.array([x["imu_acc"] for x in items], dtype=object),
+            imu_val=np.array([x["imu_val"] for x in items], dtype=object),
             cand_az=np.stack([x["cand_az"] for x in items], axis=0),
             target_idx=np.array([x["target_idx"] for x in items], dtype=np.int64),
         )
 
     d = np.load(cache_path, allow_pickle=True)
-    e_l, a_l, gs_l, is_l, y_l, s_l = [], [], [], [], [], []
+    e_l, a_l, gd_l, gv_l, ig_l, ia_l, iv_l, az_l, y_l, s_l = [], [], [], [], [], [], [], [], [], []
     for ti in range(len(d["target_idx"])):
         e = np.asarray(d["eeg_64"][ti], dtype=np.float32)
         a = np.asarray(d["aud_64"][ti], dtype=np.float32)
         gd = np.asarray(d["gaze_dir"][ti], dtype=np.float32)
         gv = np.asarray(d["gaze_val"][ti], dtype=np.float32)
         ig = np.asarray(d["imu_gyro"][ti], dtype=np.float32)
+        ia = np.asarray(d["imu_acc"][ti], dtype=np.float32)
+        iv = np.asarray(d["imu_val"][ti], dtype=np.float32)
         az = np.asarray(d["cand_az"][ti], dtype=np.float32)
-        vecs = np.stack([np.sin(np.deg2rad(az)), np.zeros_like(az), np.cos(np.deg2rad(az))], axis=1)
         y = int(d["target_idx"][ti])
         sid = str(d["subject_id"][ti])
-        t_len = min(e.shape[0], a.shape[1], gd.shape[0])
-        yaw_deg = np.cumsum(ig[:t_len, 1]) * (180.0 / np.pi) / 64.0
+        t_len = min(e.shape[0], a.shape[1], gd.shape[0], ig.shape[0])
         for end in range(640, t_len + 1, 32):
             st = end - 640
             e_l.append(e[st:end])
-            a_l.append(np.stack([a[0, st:end].T, a[1, st:end].T], axis=0))
-            gvw = gv[st:end] > 0.5
-            g_sc = np.zeros(2, dtype=np.float32)
-            if np.sum(gvw) >= 8:
-                mg = np.mean(gd[st:end][gvw], axis=0)
-                nrm = float(np.linalg.norm(mg))
-                if nrm > 1e-6:
-                    g_sc = ((mg / nrm) @ vecs.T).astype(np.float32)
-            yw = float(np.mean(yaw_deg[st:end]))
-            is_l.append(np.array([-abs(yw - az[0]) / 90.0, -abs(yw - az[1]) / 90.0], dtype=np.float32))
-            gs_l.append(g_sc)
+            a_l.append(a[:, st:end, :])
+            gd_l.append(gd[st:end])
+            gv_l.append(gv[st:end])
+            ig_l.append(ig[st:end])
+            ia_l.append(ia[st:end])
+            iv_l.append(iv[st:end])
+            az_l.append(az)
             y_l.append(y)
             s_l.append(sid)
+
+    aud_bkmt = _apply_2spk_audio_matching(np.stack(a_l).astype(np.float32))
+    rel16 = _compute_rel16(
+        np.stack(gd_l), np.stack(gv_l), np.stack(az_l),
+        np.stack(ig_l), np.stack(ia_l), np.stack(iv_l),
+    )
     return {
         "eeg": np.stack(e_l).astype(np.float32),
-        "aud_bkmt": np.stack(a_l).astype(np.float32),
-        "gaze_score": np.stack(gs_l).astype(np.float32),
-        "imu_score": np.stack(is_l).astype(np.float32),
+        "aud_bkmt": aud_bkmt,
+        "rel16": rel16,
         "y": np.array(y_l, dtype=np.int64),
         "subj": np.array(s_l, dtype=object),
     }
@@ -539,7 +584,6 @@ def _train_eval_fold_gpu(
         ck = torch.load(init_dtu_ckpt, map_location=dev)
         sd = ck["state_dict"] if "state_dict" in ck else ck
         own = model.state_dict()
-        # Transfer encoder weights; reinitialize task head (`head.*`) for MAESTRO fine-tuning
         filtered = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape and not k.startswith("head.")}
         model.load_state_dict(filtered, strict=False)
 
@@ -605,31 +649,38 @@ def _train_eval_fold_gpu(
 
     lg_tr = _get_logits(e_tr, a_tr)
     lg_te = _get_logits(e_te, a_te)
+    r_tr = win_data["rel16"][tr_idx]  # (N_tr, 2, 16)
+    r_te = win_data["rel16"][te_idx]  # (N_te, 2, 16)
+    y_tr_np = win_data["y"][tr_idx]
 
-    gs_tr, is_tr, y_tr_np = win_data["gaze_score"][tr_idx], win_data["imu_score"][tr_idx], win_data["y"][tr_idx]
-    gs_te, is_te = win_data["gaze_score"][te_idx], win_data["imu_score"][te_idx]
+    # Candidate-difference features (slot 0 - slot 1) fit via L2 logistic/ridge on training subjects only
+    def _build_X(el: np.ndarray, rel: np.ndarray, md: str) -> np.ndarray:
+        de = (el[:, 0] - el[:, 1])[:, None]
+        dg = rel[:, 0, _GAZE_REL_IDX] - rel[:, 1, _GAZE_REL_IDX]
+        di = rel[:, 0, _IMU_REL_IDX] - rel[:, 1, _IMU_REL_IDX]
+        return {
+            "eeg_only": de,
+            "gaze_only": dg,
+            "imu_only": di,
+            "eeg_gaze": np.hstack([de, dg]),
+            "eeg_imu": np.hstack([de, di]),
+            "eeg_gaze_imu": np.hstack([de, dg, di]),
+        }[md]
 
-    modes = ("eeg_only", "gaze_only", "imu_only", "eeg_gaze", "eeg_imu", "eeg_gaze_imu")
     mode_accs: dict[str, float] = {}
-    for md in modes:
-        def _feat(el: np.ndarray, gs: np.ndarray, im: np.ndarray, mname: str = md) -> np.ndarray:
-            de = (el[:, 0] - el[:, 1])[:, None]
-            dg = (gs[:, 0] - gs[:, 1])[:, None]
-            di = (im[:, 0] - im[:, 1])[:, None]
-            return {
-                "eeg_only": de, "gaze_only": dg, "imu_only": di,
-                "eeg_gaze": np.hstack([de, dg]), "eeg_imu": np.hstack([de, di]), "eeg_gaze_imu": np.hstack([de, dg, di]),
-            }[mname]
-
-        x_tr = _feat(lg_tr, gs_tr, is_tr)
-        x_te = _feat(lg_te, gs_te, is_te)
-        y_pm = np.where(y_tr_np == 0, 1.0, -1.0)
-        w = np.linalg.solve(x_tr.T @ x_tr + np.eye(x_tr.shape[1]), x_tr.T @ y_pm)
-        sc = x_te @ w
+    y_pm = np.where(y_tr_np == 0, 1.0, -1.0)
+    for md in ("eeg_only", "gaze_only", "imu_only", "eeg_gaze", "eeg_imu", "eeg_gaze_imu"):
+        x_tr = _build_X(lg_tr, r_tr, md)
+        x_te = _build_X(lg_te, r_te, md)
+        mu = np.mean(x_tr, axis=0, keepdims=True)
+        sd = np.maximum(np.std(x_tr, axis=0, keepdims=True), 1e-6)
+        x_tr_n = (x_tr - mu) / sd
+        x_te_n = (x_te - mu) / sd
+        w = np.linalg.solve(x_tr_n.T @ x_tr_n + 10.0 * np.eye(x_tr_n.shape[1]), x_tr_n.T @ y_pm)
+        sc = x_te_n @ w
         preds = np.where(np.abs(sc) <= 1e-6, -1, np.where(sc > 0, 0, 1))
         mode_accs[md] = float(np.mean(preds == y_te_np))
 
-    # Negative controls on EEG-only
     rng_c = np.random.default_rng(fold_seed + 777)
     lg_shuf = _get_logits(e_te[:, torch.from_numpy(rng_c.permutation(e_te.shape[1])).to(dev), :], a_te)
     ctrl_shuf = float(np.mean(np.argmax(lg_shuf, axis=1) == y_te_np))
@@ -654,7 +705,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--search-root", type=Path, default=Path("/kaggle/input"))
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/artifacts/maestro_mm_transfer"))
-    ap.add_argument("--dtu-ckpt-dir", type=Path, default=Path("/kaggle/working/artifacts/dtu_channel_study/checkpoints/DTU_6"))
+    ap.add_argument("--dtu-ckpt-dir", type=Path, default=None)
     ap.add_argument("--n-folds", type=int, default=4)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=256)
@@ -672,19 +723,23 @@ def main() -> int:
     if inputs["oof_npz"] is None:
         raise FileNotFoundError(f"Could not find *oof_predictions*.npz under {args.search_root}")
 
+    dtu_ckpt_dir = _discover_dtu_ckpt_dir(args.dtu_ckpt_dir, args.search_root)
+    _log(f"Resolved DTU_6 checkpoint dir for Track 3 transfer: {dtu_ckpt_dir}")
+
     has_hf = False
     montages_to_run: list[str]
     try:
         win_data = build_raw_10ch_windows(
             oof_npz_path=inputs["oof_npz"],
-            cache_path=args.out_dir / "cache" / "maestro_causal_64hz_10ch_mm.npz",
+            cache_path=args.out_dir / "cache" / "maestro_causal_64hz_10ch_mm_v2.npz",
             hf_cache_dir=args.out_dir / "hf_maestro_raw",
             max_trials=args.max_trials,
         )
         has_hf = True
         montages_to_run = ["MAESTRO_6", "MAESTRO_8", "MAESTRO_10"]
     except Exception as exc:
-        _log(f"HF raw MAESTRO unavailable ({type(exc).__name__}: add HF_TOKEN secret to run MAESTRO_8/10).")
+        _log(f"HF raw MAESTRO build failed ({type(exc).__name__}: {exc}):")
+        traceback.print_exc()
         _log("Falling back to offline `/kaggle/input` 6-ch MAESTRO multimodal caches (`MAESTRO_6` + `DTU_6 -> MAESTRO_6` transfer) ...")
         win_data = build_offline_6ch_windows(inputs)
         montages_to_run = ["MAESTRO_6"]
@@ -708,10 +763,9 @@ def main() -> int:
         for m_name in montages_to_run:
             ch_sl = MONTAGE_INDICES[m_name] if has_hf else list(range(6))
             jobs.append((m_name, ch_sl, f_idx, tr_i, va_i, te_i, None))
-        dtu_ckpt = args.dtu_ckpt_dir / f"fold_{f_idx:02d}.pt"
-        if dtu_ckpt.exists():
+        if dtu_ckpt_dir is not None and (dtu_ckpt_dir / f"fold_{f_idx:02d}.pt").exists():
             ch_sl6 = MONTAGE_INDICES["MAESTRO_6"] if has_hf else list(range(6))
-            jobs.append(("MAESTRO_6", ch_sl6, f_idx, tr_i, va_i, te_i, dtu_ckpt))
+            jobs.append(("MAESTRO_6", ch_sl6, f_idx, tr_i, va_i, te_i, dtu_ckpt_dir / f"fold_{f_idx:02d}.pt"))
 
     results = []
     with ThreadPoolExecutor(max_workers=len(devices)) as ex:
@@ -759,7 +813,7 @@ def main() -> int:
         summary.append(row)
 
     (args.out_dir / "maestro_mm_transfer_report.json").write_text(
-        json.dumps({"smoke": smoke, "has_hf_raw": has_hf, "summary": summary, "folds": results}, indent=2),
+        json.dumps({"smoke": smoke, "has_hf_raw": has_hf, "dtu_ckpt_dir": str(dtu_ckpt_dir), "summary": summary, "folds": results}, indent=2),
         encoding="utf-8",
     )
     with (args.out_dir / "maestro_mm_transfer_summary.csv").open("w", newline="", encoding="utf-8") as f:

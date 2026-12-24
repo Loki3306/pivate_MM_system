@@ -409,8 +409,8 @@ def build_raw_10ch_windows(
                 ref_channels=("M1", "M2"),
             )
             aud_prep = StatefulCausalGammatonePreprocessor(n_streams=2, norm_mode="expanding")
-            gaze_tr = CausalZOHGazeTracker(max_hold_sec=0.5, lp_hz=10.0)
-            imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True)
+            gaze_tr = CausalZOHGazeTracker(max_hold_sec=0.5, lp_hz=10.0, ring_capacity_sec=60.0)
+            imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True, ring_capacity_sec=60.0)
 
             g_t, g_xyz, g_val = raw["gaze_t"], raw["gaze_xyz"], raw["gaze_valid"]
             i_t, i_acc, i_gyr = raw["imu_t"], raw["imu_acc"], raw["imu_gyro"]
@@ -419,8 +419,10 @@ def build_raw_10ch_windows(
             if np.any(i_t < 0.0):
                 imu_prep.push_cleaned_samples(i_t[i_t < 0.0], i_acc[i_t < 0.0], i_gyr[i_t < 0.0])
 
-            gaze_tr.push_samples(g_t[g_t >= 0.0], g_xyz[g_t >= 0.0], g_val[g_t >= 0.0])
-            imu_prep.push_cleaned_samples(i_t[i_t >= 0.0], i_acc[i_t >= 0.0], i_gyr[i_t >= 0.0])
+            g_pos = (g_t >= 0.0) & (g_t <= 30.5)
+            i_pos = (i_t >= 0.0) & (i_t <= 30.5)
+            gaze_tr.push_samples(g_t[g_pos], g_xyz[g_pos], g_val[g_pos])
+            imu_prep.push_cleaned_samples(i_t[i_pos], i_acc[i_pos], i_gyr[i_pos])
 
             e500 = raw["eeg_500hz"]
             a2 = raw["aud_16khz"][[tgt, comp]]

@@ -176,10 +176,11 @@ def _extract_raw_trial_from_hf(
     )
 
     # Clean IMU (drop interleaved ~7% all-NaN rows, mergesort monotonic, dedup)
-    df_imu_clean = clean_imu_dataframe(df_imu_raw)
-    imu_t = df_imu_clean["t"].to_numpy(dtype=np.float64)
-    imu_acc = df_imu_clean[["ax", "ay", "az"]].to_numpy(dtype=np.float32)
-    imu_gyro = df_imu_clean[["gx", "gy", "gz"]].to_numpy(dtype=np.float32)
+    # `clean_imu_dataframe` returns a dict of 1D numpy arrays
+    imu_clean = clean_imu_dataframe(df_imu_raw)
+    imu_t = np.asarray(imu_clean["t"], dtype=np.float64)
+    imu_acc = np.column_stack([imu_clean["ax"], imu_clean["ay"], imu_clean["az"]]).astype(np.float32)
+    imu_gyro = np.column_stack([imu_clean["gx"], imu_clean["gy"], imu_clean["gz"]]).astype(np.float32)
 
     raw_trial = {
         "eeg_500hz": eeg_sel,

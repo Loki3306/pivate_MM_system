@@ -31,7 +31,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import csv
 import importlib
 import json
@@ -325,6 +325,102 @@ def build_offline_6ch_windows(inputs: dict[str, Path | None]) -> dict[str, np.nd
     }
 
 
+def _proc_one_raw_maestro_trial(task: tuple[dict[str, Any], Path, tuple[str, ...]]) -> dict[str, Any]:
+    """Top-level worker function (picklable for ProcessPoolExecutor across all CPU cores)."""
+    tm, hf_root, in_chs = task
+    subj_id = str(tm["subject_id"])
+    trial_id = str(tm["trial_id"])
+    tgt = int(tm["target_speaker_idx"])
+    comp = (tgt + 2) % 4
+    raw = s68._extract_raw_trial_from_hf(
+        hf_root=hf_root,
+        subj_str=subj_id,
+        trial_str=trial_id,
+        target_idx=tgt,
+        duration_sec=30.0,
+        eeg_channels=in_chs,
+    )
+    eeg_prep = StatefulCausalEEGPreprocessor(
+        in_chs,
+        selected_channels=MAESTRO_MONTAGES["MAESTRO_10"],
+        fs_in=500,
+        fs_out=64,
+        notch_hz=60.0,
+        norm_mode="expanding",
+        ref_mode="external_mastoid",
+        ref_channels=("M1", "M2"),
+    )
+    aud_prep = StatefulCausalGammatonePreprocessor(n_streams=2, norm_mode="expanding")
+    gaze_tr = CausalZOHGazeTracker(max_hold_sec=0.5, lp_hz=10.0, ring_capacity_sec=60.0)
+    imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=False, ring_capacity_sec=60.0)
+
+    g_t, g_xyz, g_val = raw["gaze_t"], raw["gaze_xyz"], raw["gaze_valid"]
+    i_t, i_acc, i_gyr = raw["imu_t"], raw["imu_acc"], raw["imu_gyro"]
+    if np.any(g_t < 0.0):
+        gaze_tr.push_samples(g_t[g_t < 0.0], g_xyz[g_t < 0.0], g_val[g_t < 0.0])
+    if np.any(i_t < 0.0):
+        imu_prep.push_cleaned_samples(i_t[i_t < 0.0], i_acc[i_t < 0.0], i_gyr[i_t < 0.0])
+
+    g_pos = (g_t >= 0.0) & (g_t <= 30.5)
+    i_pos = (i_t >= 0.0) & (i_t <= 30.5)
+    gaze_tr.push_samples(g_t[g_pos], g_xyz[g_pos], g_val[g_pos])
+    imu_prep.push_cleaned_samples(i_t[i_pos], i_acc[i_pos], i_gyr[i_pos])
+
+    e500 = raw["eeg_500hz"]
+    a2 = raw["aud_16khz"][[tgt, comp]]
+    n_chunks = min(len(e500) // 250, a2.shape[1] // 8000)
+    e_chunks, a0_chunks, a1_chunks = [], [], []
+    for c in range(n_chunks):
+        e64 = eeg_prep.process_chunk(e500[c * 250 : (c + 1) * 250], emit_64hz=True)
+        e64_r, _, _ = eeg_prep.apply_causal_car(e64)
+        eeg_prep.normalizer.update(e64_r)
+        e_chunks.append(eeg_prep.normalizer.normalize_window(e64_r))
+
+        a64 = aud_prep.process_synchronized_chunk(a2[:, c * 8000 : (c + 1) * 8000], emit_64hz=True)
+        aud_prep.normalizers[0].update(a64[0])
+        aud_prep.normalizers[1].update(a64[1])
+        a0_chunks.append(aud_prep.normalizers[0].normalize_window(a64[0]))
+        a1_chunks.append(aud_prep.normalizers[1].normalize_window(a64[1]))
+
+    e64_all = np.concatenate(e_chunks, axis=0).astype(np.float32)
+    a64_all = np.stack([np.concatenate(a0_chunks), np.concatenate(a1_chunks)], axis=0).astype(np.float32)
+    n_min = min(e64_all.shape[0], a64_all.shape[1])
+    gw, gvw = gaze_tr.read_window(n_min, window_len=n_min)
+    imu_res = imu_prep.read_window(n_min, window_len=n_min)
+    if not imu_res["has_imu"]:
+        ig = np.zeros((n_min, 3), dtype=np.float32)
+        ia = np.zeros((n_min, 3), dtype=np.float32)
+        iv = np.zeros(n_min, dtype=np.float32)
+    else:
+        fv2, sv2 = imu_res["fast_v2"], imu_res["slow_v2"]
+        ig = np.deg2rad(fv2[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)).astype(np.float32)
+        ia = (fv2[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)).astype(np.float32)
+        iv = (sv2[:, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
+
+    flip = (hash(trial_id) % 2) == 1
+    if flip:
+        a64_all = a64_all[[1, 0]]
+        az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[comp], MAESTRO_SPEAKER_AZIMUTH_DEG[tgt]], dtype=np.float32)
+        y = 1
+    else:
+        az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[tgt], MAESTRO_SPEAKER_AZIMUTH_DEG[comp]], dtype=np.float32)
+        y = 0
+
+    return {
+        "subject_id": subj_id,
+        "trial_id": trial_id,
+        "eeg_64": e64_all[:n_min],
+        "aud_64": a64_all[:, :n_min, :],
+        "gaze_dir": gw[:n_min],
+        "gaze_val": gvw[:n_min],
+        "imu_gyro": ig[:n_min],
+        "imu_acc": ia[:n_min],
+        "imu_val": iv[:n_min],
+        "cand_az": az_pair,
+        "target_idx": y,
+    }
+
+
 def build_raw_10ch_windows(
     oof_npz_path: Path,
     cache_path: Path,
@@ -383,105 +479,18 @@ def build_raw_10ch_windows(
         )
 
         in_chs = MAESTRO_MONTAGES["MAESTRO_10"] + ("M1", "M2")
-        _log(f"Processing {len(strat)} raw MAESTRO trials (MAESTRO-10 + M1/M2 ref + Gaze + IMU) ...")
-
-        def _proc_one(tm: dict[str, Any]) -> dict[str, Any]:
-            subj_id = str(tm["subject_id"])
-            trial_id = str(tm["trial_id"])
-            tgt = int(tm["target_speaker_idx"])
-            comp = (tgt + 2) % 4
-            raw = s68._extract_raw_trial_from_hf(
-                hf_root=hf_root,
-                subj_str=subj_id,
-                trial_str=trial_id,
-                target_idx=tgt,
-                duration_sec=30.0,
-                eeg_channels=in_chs,
-            )
-            eeg_prep = StatefulCausalEEGPreprocessor(
-                in_chs,
-                selected_channels=MAESTRO_MONTAGES["MAESTRO_10"],
-                fs_in=500,
-                fs_out=64,
-                notch_hz=60.0,
-                norm_mode="expanding",
-                ref_mode="external_mastoid",
-                ref_channels=("M1", "M2"),
-            )
-            aud_prep = StatefulCausalGammatonePreprocessor(n_streams=2, norm_mode="expanding")
-            gaze_tr = CausalZOHGazeTracker(max_hold_sec=0.5, lp_hz=10.0, ring_capacity_sec=60.0)
-            imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True, ring_capacity_sec=60.0)
-
-            g_t, g_xyz, g_val = raw["gaze_t"], raw["gaze_xyz"], raw["gaze_valid"]
-            i_t, i_acc, i_gyr = raw["imu_t"], raw["imu_acc"], raw["imu_gyro"]
-            if np.any(g_t < 0.0):
-                gaze_tr.push_samples(g_t[g_t < 0.0], g_xyz[g_t < 0.0], g_val[g_t < 0.0])
-            if np.any(i_t < 0.0):
-                imu_prep.push_cleaned_samples(i_t[i_t < 0.0], i_acc[i_t < 0.0], i_gyr[i_t < 0.0])
-
-            g_pos = (g_t >= 0.0) & (g_t <= 30.5)
-            i_pos = (i_t >= 0.0) & (i_t <= 30.5)
-            gaze_tr.push_samples(g_t[g_pos], g_xyz[g_pos], g_val[g_pos])
-            imu_prep.push_cleaned_samples(i_t[i_pos], i_acc[i_pos], i_gyr[i_pos])
-
-            e500 = raw["eeg_500hz"]
-            a2 = raw["aud_16khz"][[tgt, comp]]
-            n_chunks = min(len(e500) // 250, a2.shape[1] // 8000)
-            e_chunks, a0_chunks, a1_chunks = [], [], []
-            for c in range(n_chunks):
-                e64 = eeg_prep.process_chunk(e500[c * 250 : (c + 1) * 250], emit_64hz=True)
-                e64_r, _, _ = eeg_prep.apply_causal_car(e64)
-                eeg_prep.normalizer.update(e64_r)
-                e_chunks.append(eeg_prep.normalizer.normalize_window(e64_r))
-
-                a64 = aud_prep.process_synchronized_chunk(a2[:, c * 8000 : (c + 1) * 8000], emit_64hz=True)
-                aud_prep.normalizers[0].update(a64[0])
-                aud_prep.normalizers[1].update(a64[1])
-                a0_chunks.append(aud_prep.normalizers[0].normalize_window(a64[0]))
-                a1_chunks.append(aud_prep.normalizers[1].normalize_window(a64[1]))
-
-            e64_all = np.concatenate(e_chunks, axis=0).astype(np.float32)
-            a64_all = np.stack([np.concatenate(a0_chunks), np.concatenate(a1_chunks)], axis=0).astype(np.float32)
-            n_min = min(e64_all.shape[0], a64_all.shape[1])
-            gw, gvw = gaze_tr.read_window(n_min, window_len=n_min)
-            imu_res = imu_prep.read_window(n_min, window_len=n_min)
-            if not imu_res["has_imu"]:
-                ig = np.zeros((n_min, 3), dtype=np.float32)
-                ia = np.zeros((n_min, 3), dtype=np.float32)
-                iv = np.zeros(n_min, dtype=np.float32)
-            else:
-                fv2, sv2 = imu_res["fast_v2"], imu_res["slow_v2"]
-                ig = np.deg2rad(fv2[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)).astype(np.float32)
-                ia = (fv2[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)).astype(np.float32)
-                iv = (sv2[:, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
-
-            flip = (hash(trial_id) % 2) == 1
-            if flip:
-                a64_all = a64_all[[1, 0]]
-                az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[comp], MAESTRO_SPEAKER_AZIMUTH_DEG[tgt]], dtype=np.float32)
-                y = 1
-            else:
-                az_pair = np.array([MAESTRO_SPEAKER_AZIMUTH_DEG[tgt], MAESTRO_SPEAKER_AZIMUTH_DEG[comp]], dtype=np.float32)
-                y = 0
-
-            return {
-                "subject_id": subj_id,
-                "trial_id": trial_id,
-                "eeg_64": e64_all[:n_min],
-                "aud_64": a64_all[:, :n_min, :],
-                "gaze_dir": gw[:n_min],
-                "gaze_val": gvw[:n_min],
-                "imu_gyro": ig[:n_min],
-                "imu_acc": ia[:n_min],
-                "imu_val": iv[:n_min],
-                "cand_az": az_pair,
-                "target_idx": y,
-            }
+        n_workers = min(4, os.cpu_count() or 4)
+        _log(f"Processing {len(strat)} raw MAESTRO trials across {n_workers} CPU processes (MAESTRO-10 + M1/M2 ref + Gaze + IMU) ...")
+        t_proc0 = time.perf_counter()
 
         items: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            for fut in as_completed([ex.submit(_proc_one, tm) for tm in strat]):
+        tasks = [(tm, hf_root, in_chs) for tm in strat]
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            futs = [ex.submit(_proc_one_raw_maestro_trial, t) for t in tasks]
+            for done_i, fut in enumerate(as_completed(futs), start=1):
                 items.append(fut.result())
+                if done_i % 20 == 0 or done_i == len(tasks):
+                    _log(f"  Preprocessed {done_i}/{len(tasks)} raw MAESTRO trials in {time.perf_counter() - t_proc0:.1f}s")
         items.sort(key=lambda x: x["trial_id"])
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
